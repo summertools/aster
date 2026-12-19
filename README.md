@@ -274,8 +274,8 @@ while dragging in macOS Terminal to select text.
 Release archives and checksums are included in [`dist/`](dist):
 
 ```text
-dist/aster-v0.4.0-macos-x86_64.tar.gz     macOS 10.15+ · Intel
-dist/aster-v0.4.0-macos-aarch64.tar.gz    macOS 11+   · Apple Silicon
+dist/aster-v0.4.1-macos-x86_64.tar.gz     macOS 10.15+ · Intel
+dist/aster-v0.4.1-macos-aarch64.tar.gz    macOS 11+   · Apple Silicon
 dist/SHA256SUMS
 ```
 
@@ -307,7 +307,7 @@ Manual installation works too:
 ```sh
 cd dist
 shasum -a 256 -c SHA256SUMS
-tar -xzf aster-v0.4.0-macos-x86_64.tar.gz
+tar -xzf aster-v0.4.1-macos-x86_64.tar.gz
 mkdir -p ~/.local/bin && mv aster ~/.local/bin/aster
 aster --version
 ```
@@ -581,8 +581,11 @@ the three action buttons are also clickable.
 ### Mouse
 
 Mouse reporting is enabled by default (`mouse = true` in `config.toml`).
-Scroll events and left clicks are matched against hitboxes rebuilt every frame
-from what is actually on screen:
+Only button/wheel presses and SGR coordinates are requested (`?1000h` +
+`?1006h`); hover/drag motion tracking is deliberately disabled so moving the
+mouse over the terminal cannot flood the event loop. Scroll events and left
+clicks are matched against hitboxes rebuilt every frame from what is actually
+on screen:
 
 - **Wheel** scrolls the transcript (three lines per tick), info/help overlays,
   approval preview details, and moves the selection in the slash palette,
@@ -821,7 +824,7 @@ aster run --resume latest "now update the README for that change"
 
 ```json
 {
-  "version": "0.4.0",
+  "version": "0.4.1",
   "session_id": "ses_…",
   "provider": "deepseek",
   "opencode_plan": "go",
@@ -1134,7 +1137,7 @@ src/
   sanitize.rs    terminal/bidi sanitisation and truncation
 tests/
   integration.rs mock HTTP server + end-to-end agent/CLI tests
-dist/            prebuilt macOS v0.4.0 archives and SHA256SUMS
+dist/            prebuilt macOS v0.4.1 archives and SHA256SUMS
 scripts/         release build script
 ```
 

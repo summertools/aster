@@ -148,8 +148,10 @@ executes them inside the layered protections below.
   override characters. Code-block and approval previews keep layout but never
   emit untrusted escape sequences.
 - Mouse reporting is enabled by default for wheel scrolling and clicking
-  (`mouse = true`; set `mouse = false` to disable). Clicks and wheel events are
-  only matched against hitboxes rebuilt on the server from the rendered frame;
+  (`mouse = true`; set `mouse = false` to disable). Only button/wheel presses
+  and SGR coordinates are requested (`?1000h` + `?1006h`); hover and drag
+  motion tracking is disabled to avoid event floods. Clicks and wheel events
+  are only matched against hitboxes rebuilt on the server from the rendered frame;
   untrusted model, file, or tool content is sanitised before rendering and can
   never inject terminal mouse-control sequences or click UI controls. With
   mouse reporting active, native text selection in macOS Terminal requires
@@ -160,6 +162,9 @@ executes them inside the layered protections below.
 - The terminal is restored on normal exit, errors, `SIGTERM`, `SIGHUP`,
   `SIGQUIT`, and main-thread panics, including disabling mouse capture and
   bracketed paste. Worker panics are caught and reported as a turn error.
+  Terminal hangup/EOF (`POLLHUP`/`POLLERR`) is detected before crossterm's
+  event reader and exits cleanly, so closed terminal windows cannot leave
+  orphaned processes spinning at 100% CPU.
 - `aster run` cancels gracefully on `SIGINT`/`SIGTERM`/`SIGHUP`; child command
   groups are killed instead of being orphaned. TUI quit and approval-prompt
   cancellation follow the same path.

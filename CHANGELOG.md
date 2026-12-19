@@ -2,6 +2,38 @@
 
 All notable changes to Aster are documented in this file.
 
+## [0.4.1] — 2026-12-19
+
+### Fixed
+
+- **Idle CPU / orphaned process spin after terminal closes** — crossterm 0.29's
+  Unix event source ignores EOF/EIO and busy-loops inside `read()` when the
+  terminal/PTY disappears (closing a Terminal/iTerm tab or window, SSH drop,
+  or a hung-up PTY). Aster previously kept calling `crossterm::event::poll()`
+  and never observed `POLLHUP`, leaving orphaned `aster chat` processes at
+  ~100% CPU per instance. The TUI now waits with its own `poll(2)` wrapper,
+  detects `POLLHUP`/`POLLERR`/`POLLNVAL` before touching crossterm, exits
+  cleanly (cancelling/persisting any active turn), and treats EIO/EPIPE during
+  draw as a clean hangup. `SIGWINCH` and termination flags are checked every
+  iteration without relying on crossterm's blocked event source.
+- **Mouse hover flood** — mouse capture now enables only button/wheel press +
+  SGR coordinates (`?1000h` + `?1006h`) instead of crossterm's
+  `EnableMouseCapture` (which also enabled `?1003h` any-motion tracking and
+  `?1002h` drag reporting). Unhandled mouse events (such as button releases) no
+  longer mark the UI dirty or trigger redraws.
+- **Idle event loop** — the wait timeout is 12 ms while a turn is running or a
+  redraw is pending, 80 ms while a toast is visible (so it disappears
+  promptly), and 100 ms when fully idle; no frames are rendered while idle.
+  Mouse-input batches are capped at 512 events per frame to prevent floods
+  from starving rendering or shutdown checks.
+- **Toast expiry redraw** — the tick that removes an expired toast now marks
+  the frame dirty so the footer actually refreshes.
+
+### Changed
+
+- Version bumped to `0.4.1`; release archives in `dist/` rebuilt for
+  `x86_64` (macOS 10.15+) and `aarch64` (macOS 11+).
+
 ## [0.4.0] — 2026-12-19
 
 Token profiles, model-aware thinking controls, and OpenCode free-model reference.

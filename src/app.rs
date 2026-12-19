@@ -1734,18 +1734,26 @@ impl App {
     // -----------------------------------------------------------------------
 
     /// Handle a crossterm mouse event (wheel, left click). All targets come
-    /// from `hit_regions`, which the renderer rebuilds every frame.
-    pub fn handle_mouse(&mut self, mouse: MouseEvent) {
+    /// from `hit_regions`, which the renderer rebuilds every frame. Returns
+    /// `true` when the event changed UI state and a redraw is needed.
+    pub fn handle_mouse(&mut self, mouse: MouseEvent) -> bool {
         match mouse.kind {
-            MouseEventKind::ScrollUp => self.mouse_scroll(-3),
-            MouseEventKind::ScrollDown => self.mouse_scroll(3),
+            MouseEventKind::ScrollUp => {
+                self.mouse_scroll(-3);
+                true
+            }
+            MouseEventKind::ScrollDown => {
+                self.mouse_scroll(3);
+                true
+            }
             MouseEventKind::Down(MouseButton::Left) => {
                 self.mouse_click(mouse.column, mouse.row);
                 // Invalidate hitboxes until the next frame so a double click
                 // arriving before redraw can never activate a stale target.
                 self.hit_regions = HitRegions::default();
+                true
             }
-            _ => {}
+            _ => false,
         }
     }
 

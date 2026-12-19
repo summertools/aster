@@ -206,8 +206,8 @@ Terminal 中按住 **Option** 拖动可选择文本。
 仓库的 [`dist/`](dist) 目录已包含可直接使用的归档与校验文件：
 
 ```text
-dist/aster-v0.4.0-macos-x86_64.tar.gz     macOS 10.15+ · Intel
-dist/aster-v0.4.0-macos-aarch64.tar.gz    macOS 11+   · Apple Silicon
+dist/aster-v0.4.1-macos-x86_64.tar.gz     macOS 10.15+ · Intel
+dist/aster-v0.4.1-macos-aarch64.tar.gz    macOS 11+   · Apple Silicon
 dist/SHA256SUMS
 ```
 
@@ -238,7 +238,7 @@ export PATH="$HOME/.local/bin:$PATH"
 ```sh
 cd dist
 shasum -a 256 -c SHA256SUMS
-tar -xzf aster-v0.4.0-macos-x86_64.tar.gz
+tar -xzf aster-v0.4.1-macos-x86_64.tar.gz
 mkdir -p ~/.local/bin && mv aster ~/.local/bin/aster
 aster --version
 ```
@@ -476,8 +476,9 @@ aster chat --resume latest
 
 ### 鼠标
 
-鼠标追踪默认开启（`config.toml` 中 `mouse = true`）。滚轮与左键点击会与每帧按实际
-渲染结果重建的命中区域匹配：
+鼠标追踪默认开启（`config.toml` 中 `mouse = true`）。Aster 只请求按键/滚轮按下与
+SGR 坐标（`?1000h` + `?1006h`），不启用悬停/拖动移动追踪，避免鼠标在终端上移动时
+产生事件洪水；滚轮与左键点击会与每帧按实际渲染结果重建的命中区域匹配：
 
 - **滚轮**：滚动对话记录（每格 3 行）、信息/帮助浮层与审批详情，在选择器、命令面板
   与主题选择器中移动选项并触发主题实时预览。
@@ -675,7 +676,7 @@ aster run --resume latest "现在更新 README"
 
 ```json
 {
-  "version": "0.4.0",
+  "version": "0.4.1",
   "session_id": "ses_…",
   "provider": "deepseek",
   "opencode_plan": "go",
@@ -952,7 +953,7 @@ src/
   sanitize.rs    终端/双向字符清理与截断
 tests/
   integration.rs 模拟 HTTP 服务端 + Agent/CLI 端到端测试
-dist/            预编译 macOS v0.4.0 归档与 SHA256SUMS
+dist/            预编译 macOS v0.4.1 归档与 SHA256SUMS
 scripts/         发布构建脚本
 ```
 
