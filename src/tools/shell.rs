@@ -759,19 +759,19 @@ pub fn run_shell(
 
 #[cfg(unix)]
 fn build_command(command: &str, profile: Option<&str>) -> Command {
+    #[cfg(target_os = "macos")]
     if let Some(profile) = profile {
-        #[cfg(target_os = "macos")]
-        {
-            let mut process = Command::new(SANDBOX_EXEC);
-            process
-                .arg("-p")
-                .arg(profile)
-                .arg("/bin/sh")
-                .arg("-c")
-                .arg(command);
-            return process;
-        }
+        let mut process = Command::new(SANDBOX_EXEC);
+        process
+            .arg("-p")
+            .arg(profile)
+            .arg("/bin/sh")
+            .arg("-c")
+            .arg(command);
+        return process;
     }
+    #[cfg(not(target_os = "macos"))]
+    let _ = profile;
     let mut process = Command::new("/bin/sh");
     process.arg("-c").arg(command);
     process

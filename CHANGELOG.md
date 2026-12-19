@@ -6,6 +6,10 @@ All notable changes to Aster are documented in this file.
 
 ### Fixed
 
+- **Linux CI build fix** — `tools::shell::build_command` compiled with an
+  unused `profile` parameter on non-macOS Unix targets, which failed
+  `cargo clippy -- -D warnings` on Ubuntu CI; it is now gated to macOS where
+  Seatbelt is actually used.
 - **Idle CPU / orphaned process spin after terminal closes** — crossterm 0.29's
   Unix event source ignores EOF/EIO and busy-loops inside `read()` when the
   terminal/PTY disappears (closing a Terminal/iTerm tab or window, SSH drop,
