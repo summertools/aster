@@ -23,7 +23,6 @@ clap = { version = "4.6", features = ["derive"] }
 crossterm = { version = "0.29", default-features = false, features = ["bracketed-paste", "events", "windows"] }
 globset = "0.4"
 libc = "0.2"
-pulldown-cmark = { version = "0.13", default-features = false, features = ["simd"] }
 rand = "0.8"
 ratatui = { version = "0.30", features = ["crossterm"] }
 regex = "1.12"

@@ -10,6 +10,11 @@ All notable changes to Aster are documented in this file.
   unused `profile` parameter on non-macOS Unix targets, which failed
   `cargo clippy -- -D warnings` on Ubuntu CI; it is now gated to macOS where
   Seatbelt is actually used.
+- **Rust 1.100 / Clippy compatibility** — updated six test assertions for the
+  new `clippy::assert_is_empty` lint (no behavioural change) and removed the
+  unused `pulldown-cmark` dependency (and its lockfile entries) flagged by
+  Cargo 1.100, so `cargo clippy --locked --all-targets -- -D warnings` passes
+  on Linux and macOS with the current stable toolchain.
 - **Idle CPU / orphaned process spin after terminal closes** — crossterm 0.29's
   Unix event source ignores EOF/EIO and busy-loops inside `read()` when the
   terminal/PTY disappears (closing a Terminal/iTerm tab or window, SSH drop,

@@ -3867,7 +3867,10 @@ mod tests {
             .all(|&i| choices[i].plan == OpenCodePlan::Payg));
         let all = filtered_model_indices(&choices, "");
         assert_eq!(all.len(), choices.len());
-        assert!(filtered_model_indices(&choices, "zzzz-no-such-model").is_empty());
+        assert_eq!(
+            filtered_model_indices(&choices, "zzzz-no-such-model"),
+            Vec::<usize>::new()
+        );
     }
 
     #[test]
@@ -4252,7 +4255,7 @@ mod tests {
         assert_eq!(app.config.mode, Mode::Build);
         app.input.set_text("/new Fresh start");
         app.start_turn();
-        assert!(app.session.messages.is_empty());
+        assert_eq!(app.session.messages, Vec::new());
         assert!(app.blocks.is_empty());
         assert_eq!(app.session.title.as_deref(), Some("Fresh start"));
     }
@@ -4381,7 +4384,7 @@ mod tests {
         app.close_tab(0);
         assert_eq!(app.tabs.len(), 1);
         assert_eq!(app.active_tab, 0);
-        assert!(app.session.messages.is_empty());
+        assert_eq!(app.session.messages, Vec::new());
         assert!(app.input.is_empty());
     }
 

@@ -2633,7 +2633,7 @@ mod tests {
             (140, 40),
         ] {
             let output = draw(&mut app, w, h);
-            assert!(!output.is_empty());
+            assert_ne!(output, "");
         }
     }
 

@@ -1346,7 +1346,7 @@ mod tests {
         fs::write(&paths.config_file, "provider = [not valid").unwrap();
         let loaded = Config::load(&paths);
         assert!(loaded.existed);
-        assert!(!loaded.warnings.is_empty());
+        assert_ne!(loaded.warnings, Vec::<String>::new());
         assert_eq!(loaded.config, Config::default());
     }
 
@@ -1379,7 +1379,7 @@ mod tests {
         config.save(&paths).unwrap();
         let loaded = Config::load(&paths);
         assert_eq!(loaded.config, config);
-        assert!(loaded.warnings.is_empty());
+        assert_eq!(loaded.warnings, Vec::<String>::new());
     }
 
     #[test]
