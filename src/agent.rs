@@ -406,11 +406,26 @@ fn context_estimate(session: &Session, system: &str, tools_tokens: usize) -> usi
     estimate_prompt_tokens(system) + tools_tokens + session.estimated_tokens() + 32
 }
 
-/// Best available estimate of the next request's prompt size: the local
-/// heuristic, or the provider-reported prompt tokens of the last response if
-/// that is larger.
+/// Best available estimate of the next request's prompt size: the provider
+/// baseline from the last response plus estimated tokens appended since then,
+/// or the local heuristic before the first provider reply.
 fn effective_context_estimate(session: &Session, system: &str, tools_tokens: usize) -> usize {
-    context_estimate(session, system, tools_tokens).max(session.last_prompt_tokens as usize)
+    let local = context_estimate(session, system, tools_tokens);
+    session.effective_context_tokens(local)
+}
+
+/// Append an assistant reply and, when the provider reported usage, record the
+/// measured context baseline (prompt tokens + the assistant reply just added).
+fn append_assistant_with_context(
+    session: &mut Session,
+    assistant: ChatMessage,
+    prompt_tokens: Option<u64>,
+) {
+    let assistant_tokens = assistant.estimated_tokens();
+    session.add_assistant(assistant);
+    if let Some(prompt_tokens) = prompt_tokens {
+        session.record_response_context(prompt_tokens, assistant_tokens);
+    }
 }
 
 fn api_error_to_result(error: ApiError, cancel: &AtomicBool) -> TurnResult {
@@ -436,8 +451,8 @@ fn run_chat(
     cancel: &AtomicBool,
     approver: &Approver,
 ) -> TurnResult {
-    let budget = config.context_tokens as usize;
-    let threshold = budget * 3 / 4;
+    let budget = config.context_budget();
+    let threshold = config.compaction_threshold();
     let mut allowed_session: HashSet<ToolKind> = HashSet::new();
 
     for step in 1..=config.max_steps {
@@ -472,8 +487,11 @@ fn run_chat(
                 Err(error) => return api_error_to_result(error, cancel),
             }
             estimate = effective_context_estimate(session, system, tools_tokens);
-            if estimate > budget {
-                let trimmed = trim_to_budget(session, budget * 2 / 3);
+            if estimate > threshold {
+                // Compaction could not get far enough (for example one huge
+                // recent turn). Trim deterministically so the next request is
+                // safe to send and the turn can continue.
+                let trimmed = trim_to_budget(session, budget * 3 / 5);
                 if trimmed > 0 {
                     session.touch();
                     let _ = store.save(session);
@@ -481,7 +499,7 @@ fn run_chat(
                         tx,
                         NoticeLevel::Warn,
                         format!(
-                            "Conversation still exceeded the context budget; trimmed {trimmed} older tool output(s) to continue safely."
+                            "Context was still above the safe limit after compaction; trimmed {trimmed} older item(s) to continue safely."
                         ),
                     );
                 }
@@ -509,12 +527,12 @@ fn run_chat(
             return TurnResult::Cancelled;
         }
 
+        let prompt_tokens = result
+            .usage
+            .as_ref()
+            .map(|usage| usage.input_tokens)
+            .filter(|tokens| *tokens > 0);
         if let Some(usage) = &result.usage {
-            if usage.input_tokens > 0 {
-                // Provider-reported prompt size for the request we just made:
-                // the most accurate context measurement available.
-                session.last_prompt_tokens = usage.input_tokens;
-            }
             session.usage.add(usage);
             send(tx, AgentEvent::UsageUpdated(session.usage.clone()));
         }
@@ -548,7 +566,7 @@ fn run_chat(
                 };
                 let assistant =
                     ChatMessage::assistant(Some(result.content.clone()), reasoning, Vec::new());
-                session.add_assistant(assistant);
+                append_assistant_with_context(session, assistant, prompt_tokens);
                 let _ = store.save(session);
                 send(
                     tx,
@@ -572,7 +590,7 @@ fn run_chat(
             };
             let assistant =
                 ChatMessage::assistant(Some(result.content.clone()), reasoning, Vec::new());
-            session.add_assistant(assistant);
+            append_assistant_with_context(session, assistant, prompt_tokens);
             let _ = store.save(session);
             send(
                 tx,
@@ -615,7 +633,7 @@ fn run_chat(
             reasoning_for_history,
             result.tool_calls.clone(),
         );
-        session.add_assistant(assistant);
+        append_assistant_with_context(session, assistant, prompt_tokens);
         let _ = store.save(session);
         send(
             tx,
@@ -864,7 +882,7 @@ fn run_compact(
     if cancel.load(Ordering::Relaxed) {
         return TurnResult::Cancelled;
     }
-    let budget = config.context_tokens as usize;
+    let budget = config.context_budget();
     let before = effective_context_estimate(session, system, tools_tokens);
     let report = match compact_session(api, session, budget, true, tx, cancel) {
         Ok(report) => report,
@@ -986,7 +1004,7 @@ fn summary_request(
     older: &[ChatMessage],
     budget: usize,
 ) -> Vec<ChatMessage> {
-    let max_chars = budget.saturating_mul(2).clamp(24_000, 160_000);
+    let max_chars = (budget / 2).clamp(24_000, 500_000);
     let transcript = render_transcript(previous_summary, older, max_chars);
     let system = "You compact conversations for a coding agent. Write a dense, faithful summary of the earlier conversation so work can continue without the original messages. Preserve: the user's goals and constraints, decisions and rationale, files inspected or changed with paths, important code and API details, commands run and their outcomes (tests, builds, errors), the current plan and progress, and open questions or next steps. Do not invent facts. Use short plain-text bullets under the headings Goals, Changes, Findings, Verification, and Open items.";
     let user = format!("Earlier conversation to compact:\n\n{transcript}");
@@ -1001,7 +1019,7 @@ fn trim_to_budget(session: &mut Session, target_tokens: usize) -> usize {
     loop {
         if session.estimated_tokens() <= target_tokens {
             if trimmed > 0 {
-                session.last_prompt_tokens = 0;
+                session.reset_context_measurement();
             }
             return trimmed;
         }
@@ -1043,17 +1061,17 @@ fn trim_to_budget(session: &mut Session, target_tokens: usize) -> usize {
         session.touch();
         trimmed += 1;
     }
-    // 3. Still too large with one turn: drop reasoning from old assistant
-    //    messages and shorten very long assistant text.
+    // 3. Still too large with one turn: drop reasoning from assistant
+    //    messages so the next request has more room.
     if session.estimated_tokens() > target_tokens {
         for message in &mut session.messages {
-            if message.is_assistant() {
-                message.reasoning_content = None;
+            if message.is_assistant() && message.reasoning_content.take().is_some() {
+                trimmed += 1;
             }
         }
     }
     if trimmed > 0 {
-        session.last_prompt_tokens = 0;
+        session.reset_context_measurement();
     }
     trimmed
 }
@@ -1071,7 +1089,7 @@ fn compact_session(
 ) -> Result<Option<CompactReport>, ApiError> {
     let Some(split) = choose_split(&session.messages, budget) else {
         // Single turn: only trim if we are actually over the budget.
-        let trimmed = if session.estimated_tokens() > budget * 3 / 4 {
+        let trimmed = if session.estimated_tokens() > budget * 9 / 10 {
             trim_to_budget(session, budget * 2 / 3)
         } else {
             0
@@ -1113,10 +1131,10 @@ fn compact_session(
             let dropped = older.len();
             session.messages = recent;
             session.summary = Some(summary);
-            session.last_prompt_tokens = 0;
+            session.reset_context_measurement();
             session.touch();
             let mut trimmed = 0usize;
-            if session.estimated_tokens() > budget * 3 / 4 {
+            if session.estimated_tokens() > budget * 9 / 10 {
                 trimmed = trim_to_budget(session, budget * 2 / 3);
             }
             Ok(Some(CompactReport {

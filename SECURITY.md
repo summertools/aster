@@ -145,11 +145,19 @@ executes them inside the layered protections below.
   sanitisation that strips ESC/CSI/OSC sequences, C0/C1 controls, DEL, and bidi
   override characters. Code-block and approval previews keep layout but never
   emit untrusted escape sequences.
-- The TUI never enables mouse tracking, so native text selection and copy keep
-  working and untrusted content cannot click UI controls.
+- Mouse reporting is enabled by default for wheel scrolling and clicking
+  (`mouse = true`; set `mouse = false` to disable). Clicks and wheel events are
+  only matched against hitboxes rebuilt on the server from the rendered frame;
+  untrusted model, file, or tool content is sanitised before rendering and can
+  never inject terminal mouse-control sequences or click UI controls. With
+  mouse reporting active, native text selection in macOS Terminal requires
+  holding **Option** while dragging (or set `mouse = false`).
+- Session tab titles are sanitised and collapsed to one line before rendering.
+  Creating, switching, or closing tabs is refused while an agent turn is
+  running, so worker events and approvals always belong to the visible session.
 - The terminal is restored on normal exit, errors, `SIGTERM`, `SIGHUP`,
-  `SIGQUIT`, and main-thread panics. Worker panics are caught and reported as a
-  turn error.
+  `SIGQUIT`, and main-thread panics, including disabling mouse capture and
+  bracketed paste. Worker panics are caught and reported as a turn error.
 - `aster run` cancels gracefully on `SIGINT`/`SIGTERM`/`SIGHUP`; child command
   groups are killed instead of being orphaned. TUI quit and approval-prompt
   cancellation follow the same path.
@@ -185,7 +193,8 @@ repositories you trust.
   commands run with your user's network identity.
 - Keep `sandbox = "auto"` unless a build genuinely needs files outside the
   workspace; consider a container or VM for untrusted code.
-- Use `/context` to monitor context growth; on 1M-token DeepSeek models the
-  default budget is 1M tokens and auto-compaction triggers at 75%.
+- Use `/context` to monitor context growth; on 1M-token models the default
+  automatic budget is the full 1M window and auto-compaction triggers at 950k
+  tokens (an explicit `context_tokens` override triggers at 95% of that budget).
 - Release archives are not Apple-notarized; verify `SHA256SUMS` before removing
   the quarantine attribute on a downloaded binary.

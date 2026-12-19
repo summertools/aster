@@ -264,6 +264,9 @@ impl ColorMode {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    /// Configuration schema version used for safe migrations (current: 2).
+    #[serde(default)]
+    pub config_version: u32,
     pub provider: ProviderKind,
     pub model: String,
     pub opencode_plan: OpenCodePlan,
@@ -281,12 +284,14 @@ pub struct Config {
     pub max_tool_output: usize,
     pub max_tokens: u32,
     pub sandbox: SandboxMode,
+    pub mouse: bool,
     pub truecolor: ColorMode,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
+            config_version: 2,
             provider: ProviderKind::OpenCode,
             model: ProviderKind::OpenCode.default_model().to_owned(),
             opencode_plan: OpenCodePlan::Go,
@@ -300,10 +305,11 @@ impl Default for Config {
             max_steps: 32,
             max_retries: 3,
             command_timeout_secs: 120,
-            context_tokens: 1_000_000,
+            context_tokens: 0,
             max_tool_output: 24_000,
             max_tokens: 0,
             sandbox: SandboxMode::Auto,
+            mouse: true,
             truecolor: ColorMode::Auto,
         }
     }
@@ -494,6 +500,18 @@ impl Config {
     /// Clamp numeric values and repair obviously invalid strings.
     pub fn normalize(&mut self) -> Vec<String> {
         let mut warnings = Vec::new();
+        // Schema migration: v0.1 configs used a 96k context budget before DeepSeek
+        // and OpenCode moved to 1M windows. Migrate the old default to automatic.
+        if self.config_version < 2 {
+            if self.context_tokens == 96_000 {
+                self.context_tokens = 0;
+                warnings.push(
+                    "migrated legacy context_tokens = 96000 to automatic (1M model window)"
+                        .to_owned(),
+                );
+            }
+            self.config_version = 2;
+        }
         self.model = self.model.trim().to_owned();
         if self.model.is_empty() {
             self.model = self.provider.default_model().to_owned();
@@ -523,13 +541,15 @@ impl Config {
             "command_timeout_secs",
             &mut warnings,
         );
-        clamp_with_warning(
-            &mut self.context_tokens,
-            8_000,
-            4_000_000,
-            "context_tokens",
-            &mut warnings,
-        );
+        if self.context_tokens != 0 {
+            clamp_with_warning(
+                &mut self.context_tokens,
+                8_000,
+                4_000_000,
+                "context_tokens",
+                &mut warnings,
+            );
+        }
         clamp_with_warning(
             &mut self.max_tool_output,
             1_000,
@@ -557,6 +577,39 @@ impl Config {
             }
         }
         warnings
+    }
+
+    /// Real context window of the active model. DeepSeek V4.1 Flash/Pro and
+    /// the bundled OpenCode presets are 1M tokens; unknown/custom ids fall back
+    /// to 1M because every current OpenCode/DeepSeek agent model supports it.
+    pub fn context_window(&self) -> usize {
+        crate::models::context_window(self.provider, self.opencode_plan, &self.model)
+            .map_or(1_000_000, |tokens| tokens as usize)
+            .max(1)
+    }
+
+    /// Effective auto-compaction budget: `context_tokens` when set to a positive
+    /// value, otherwise the real model context window (1M by default).
+    pub fn context_budget(&self) -> usize {
+        if self.context_tokens == 0 {
+            self.context_window()
+        } else {
+            self.context_tokens as usize
+        }
+    }
+
+    /// Effective context level at which automatic compaction runs.
+    ///
+    /// With the automatic 1M window this is ~950k tokens (50k headroom for the
+    /// current request and reply). With an explicit smaller `context_tokens`
+    /// override it is 95% of that budget.
+    pub fn compaction_threshold(&self) -> usize {
+        let budget = self.context_budget();
+        if self.context_tokens == 0 {
+            budget.saturating_sub(50_000).max(budget / 2)
+        } else {
+            (budget * 95 / 100).max(1)
+        }
     }
 
     /// Return the configured base URL for `provider` and plan.
@@ -625,6 +678,7 @@ impl Config {
                 self.command_timeout_secs = parse_u64(value, "command_timeout_secs")?;
             }
             "context_tokens" => self.context_tokens = parse_u32(value, "context_tokens")?,
+            "mouse" => self.mouse = parse_bool(value)?,
             "max_tool_output" => {
                 self.max_tool_output = parse_u32(value, "max_tool_output")? as usize;
             }
@@ -633,7 +687,7 @@ impl Config {
             "truecolor" => self.truecolor = ColorMode::parse(value)?,
             other => {
                 return Err(AsterError::config(format!(
-                    "unknown setting '{other}' (known: provider, model, opencode_plan, deepseek_base_url, opencode_base_url, thinking, effort, mode, theme, show_reasoning, max_steps, max_retries, command_timeout_secs, context_tokens, max_tool_output, max_tokens, sandbox, truecolor)"
+                    "unknown setting '{other}' (known: provider, model, opencode_plan, deepseek_base_url, opencode_base_url, thinking, effort, mode, theme, show_reasoning, max_steps, max_retries, command_timeout_secs, context_tokens, max_tool_output, max_tokens, sandbox, mouse, truecolor)"
                 )));
             }
         }
@@ -760,7 +814,11 @@ mod tests {
         assert_eq!(config.mode, Mode::Build);
         assert_eq!(config.theme, "one-atom-dark");
         assert_eq!(config.max_steps, 32);
-        assert_eq!(config.context_tokens, 1_000_000);
+        assert_eq!(config.context_tokens, 0);
+        assert!(config.mouse);
+        assert_eq!(config.context_window(), 1_000_000);
+        assert_eq!(config.context_budget(), 1_000_000);
+        assert_eq!(config.compaction_threshold(), 950_000);
     }
 
     #[test]
@@ -804,6 +862,42 @@ mod tests {
         let loaded = Config::load(&paths);
         assert_eq!(loaded.config, config);
         assert!(loaded.warnings.is_empty());
+    }
+
+    #[test]
+    fn legacy_context_budget_migrates_to_automatic_1m_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::from_root(dir.path());
+        fs::write(
+            &paths.config_file,
+            "provider = \"deepseek\"\nmodel = \"deepseek-flash\"\ncontext_tokens = 96000\n",
+        )
+        .unwrap();
+        let loaded = Config::load(&paths);
+        assert_eq!(loaded.config.context_tokens, 0);
+        assert_eq!(loaded.config.context_budget(), 1_000_000);
+        assert!(loaded
+            .warnings
+            .iter()
+            .any(|w| w.contains("migrated legacy context_tokens")));
+
+        // An explicit non-default budget is preserved, while the window stays 1M.
+        fs::write(
+            &paths.config_file,
+            "provider = \"deepseek\"\nmodel = \"deepseek-v4-pro\"\ncontext_tokens = 64000\n",
+        )
+        .unwrap();
+        let loaded = Config::load(&paths);
+        assert_eq!(loaded.config.context_tokens, 64_000);
+        assert_eq!(loaded.config.context_window(), 1_000_000);
+        assert_eq!(loaded.config.context_budget(), 64_000);
+        assert_eq!(loaded.config.compaction_threshold(), 60_800);
+
+        // New configs are written with automatic budget (0) and schema version 2.
+        let text = Config::default().to_commented_toml();
+        assert!(text.contains("config_version = 2"));
+        assert!(text.contains("context_tokens = 0"));
+        assert!(text.contains("mouse = true"));
     }
 
     #[test]

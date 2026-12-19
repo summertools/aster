@@ -65,6 +65,13 @@ pub struct Session {
     /// request. Zero until a response has been received or after compaction.
     #[serde(default)]
     pub last_prompt_tokens: u64,
+    /// Provider-measured baseline for context monitoring: prompt tokens of the
+    /// last completed request plus the assistant reply that followed it.
+    #[serde(default)]
+    pub context_baseline_tokens: u64,
+    /// Number of session messages covered by `context_baseline_tokens`.
+    #[serde(default)]
+    pub context_baseline_messages: usize,
     /// Session this one was forked from, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<String>,
@@ -103,6 +110,8 @@ impl Session {
             usage: UsageTotals::default(),
             changes: Vec::new(),
             last_prompt_tokens: 0,
+            context_baseline_tokens: 0,
+            context_baseline_messages: 0,
             parent_id: None,
         }
     }
@@ -139,6 +148,8 @@ impl Session {
             usage: UsageTotals::default(),
             changes: self.changes.clone(),
             last_prompt_tokens: 0,
+            context_baseline_tokens: 0,
+            context_baseline_messages: 0,
             parent_id: Some(self.id.clone()),
         }
     }
@@ -171,6 +182,43 @@ impl Session {
             }
         } else {
             self.changes.push(change.clone());
+        }
+    }
+
+    /// Record the provider-reported prompt size of the request that produced
+    /// the most recently appended assistant message. The baseline covers every
+    /// message currently in the session; later messages (tool results, new user
+    /// turns) are added on top when estimating the next request.
+    pub fn record_response_context(&mut self, prompt_tokens: u64, assistant_tokens: usize) {
+        if prompt_tokens == 0 {
+            return;
+        }
+        self.last_prompt_tokens = prompt_tokens;
+        self.context_baseline_tokens = prompt_tokens.saturating_add(assistant_tokens as u64);
+        self.context_baseline_messages = self.messages.len();
+    }
+
+    /// Forget provider-reported measurements after compaction, trimming, fork,
+    /// or any other structural rewrite of the history.
+    pub fn reset_context_measurement(&mut self) {
+        self.last_prompt_tokens = 0;
+        self.context_baseline_tokens = 0;
+        self.context_baseline_messages = 0;
+    }
+
+    /// Best estimate of the next request's prompt tokens. When a provider
+    /// baseline exists, use `baseline + estimated tokens appended since then`;
+    /// otherwise fall back to the local heuristic.
+    pub fn effective_context_tokens(&self, local_estimate: usize) -> usize {
+        if self.context_baseline_tokens > 0 && self.context_baseline_messages <= self.messages.len()
+        {
+            let extra: usize = self.messages[self.context_baseline_messages..]
+                .iter()
+                .map(ChatMessage::estimated_tokens)
+                .sum();
+            (self.context_baseline_tokens as usize).saturating_add(extra)
+        } else {
+            local_estimate
         }
     }
 
@@ -804,6 +852,39 @@ mod tests {
         ));
         assert_eq!(session.final_assistant_text().as_deref(), Some("final"));
     }
+    #[test]
+    fn context_baseline_uses_provider_tokens_plus_appended_messages() {
+        let mut session = Session::new(
+            Path::new("/tmp/p"),
+            ProviderKind::DeepSeek,
+            OpenCodePlan::Go,
+            "deepseek-flash",
+        );
+        session.add_user("hello");
+        assert_eq!(session.effective_context_tokens(2_000), 2_000);
+        // Simulate a reply whose provider-reported prompt was 812 tokens and
+        // whose assistant message estimates to 20 tokens.
+        session.add_assistant(ChatMessage::assistant(
+            Some("hi there".to_owned()),
+            None,
+            vec![],
+        ));
+        let assistant_tokens = session.messages.last().unwrap().estimated_tokens();
+        session.record_response_context(812, assistant_tokens);
+        assert_eq!(session.last_prompt_tokens, 812);
+        let base = session.effective_context_tokens(2_000);
+        assert_eq!(base, 812 + assistant_tokens);
+        // Tool output appended afterwards is added on top of the baseline.
+        session
+            .messages
+            .push(ChatMessage::tool("c1", "x".repeat(400)));
+        let tool_tokens = session.messages.last().unwrap().estimated_tokens();
+        assert_eq!(session.effective_context_tokens(2_000), base + tool_tokens);
+        session.reset_context_measurement();
+        assert_eq!(session.last_prompt_tokens, 0);
+        assert_eq!(session.effective_context_tokens(2_000), 2_000);
+    }
+
     #[test]
     fn fork_copies_conversation_with_a_new_id_and_parent_link() {
         let mut parent = Session::new(

@@ -2203,3 +2203,229 @@ fn cli_sessions_fork_branches_history_into_a_new_session_file() {
     assert!(contents.contains(&"First answer."));
     assert!(contents.contains(&"second question"));
 }
+
+#[test]
+fn automatic_1m_context_compacts_at_950k_and_continues_the_same_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = test_paths(dir.path());
+    let ws = test_workspace(dir.path());
+    write_key(
+        &paths,
+        ProviderKind::DeepSeek,
+        "sk-test-auto-1m-key-1234567890",
+    );
+    let server = MockServer::new(Arc::new(|request, _index| {
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        if body["stream"] == false {
+            MockResponse::json(
+                200,
+                json!({
+                    "choices": [{"message": {"role": "assistant", "content": "SUMMARY: big log inspected; final question pending."}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 500, "completion_tokens": 20, "total_tokens": 520}
+                }),
+            )
+        } else {
+            final_text_stream(
+                "Continued after 1M compaction.",
+                json!({"prompt_tokens": 80, "completion_tokens": 6, "total_tokens": 86}),
+            )
+        }
+    }));
+    let config = deepseek_config(&server);
+    assert_eq!(config.context_tokens, 0);
+    assert_eq!(config.context_window(), 1_000_000);
+    assert_eq!(config.context_budget(), 1_000_000);
+    assert_eq!(config.compaction_threshold(), 950_000);
+
+    let mut session = Session::new(
+        &ws,
+        ProviderKind::DeepSeek,
+        OpenCodePlan::Go,
+        "deepseek-flash",
+    );
+    session.add_user("inspect the huge log");
+    session.add_assistant(ChatMessage::assistant(
+        None,
+        Some("reading".to_owned()),
+        vec![aster::api::ToolCall {
+            id: "call_big".to_owned(),
+            name: "read_file".to_owned(),
+            arguments: "{\"path\":\"huge.log\"}".to_owned(),
+        }],
+    ));
+    session
+        .messages
+        .push(ChatMessage::tool("call_big", "z".repeat(4_200_000)));
+    session.add_assistant(ChatMessage::assistant(
+        Some("done".to_owned()),
+        Some("ok".to_owned()),
+        vec![],
+    ));
+    session.add_user("small follow up");
+    session.add_assistant(ChatMessage::assistant(
+        Some("noted".to_owned()),
+        None,
+        vec![],
+    ));
+    assert!(
+        session.estimated_tokens() > config.compaction_threshold(),
+        "fixture must exceed the 950k auto-compaction trigger"
+    );
+    let before_messages = session.messages.len();
+    let request = TurnRequest {
+        config,
+        paths: paths.clone(),
+        workspace: ws,
+        session,
+        kind: TurnKind::Chat,
+        input: Some("final question".to_owned()),
+    };
+    let report = run_turn(request, auto_approver(), Arc::new(AtomicBool::new(false)));
+    assert_eq!(report.outcome, TurnOutcome::Completed, "{:?}", report.error);
+    assert_eq!(report.deltas, "Continued after 1M compaction.");
+    assert!(report
+        .session
+        .summary
+        .as_deref()
+        .unwrap()
+        .contains("SUMMARY: big log inspected"));
+    assert!(report.session.messages.len() < before_messages);
+    report.session.validate().unwrap();
+    assert!(
+        report
+            .notices
+            .iter()
+            .any(|notice| notice.contains("Context is getting large")),
+        "notices: {:?}",
+        report.notices
+    );
+    assert!(
+        report
+            .notices
+            .iter()
+            .any(|notice| notice.contains("Context compacted")),
+        "notices: {:?}",
+        report.notices
+    );
+
+    let requests = server.requests();
+    assert_eq!(
+        requests.len(),
+        2,
+        "summary request followed by the original streaming request"
+    );
+    assert_eq!(requests[0].json()["stream"], false);
+    let stream_request = requests[1].json();
+    assert_eq!(stream_request["stream"], true);
+    let wire = stream_request["messages"].as_array().unwrap();
+    assert_eq!(wire[0]["role"], "system");
+    assert_eq!(wire[1]["role"], "system");
+    assert!(wire[1]["content"]
+        .as_str()
+        .unwrap()
+        .contains("SUMMARY: big log inspected"));
+    assert_eq!(wire.last().unwrap()["content"], "final question");
+}
+
+#[test]
+fn failed_compaction_summary_trims_and_continues_the_same_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = test_paths(dir.path());
+    let ws = test_workspace(dir.path());
+    write_key(
+        &paths,
+        ProviderKind::DeepSeek,
+        "sk-test-fallback-key-1234567890",
+    );
+    let server = MockServer::new(Arc::new(|request, _index| {
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        if body["stream"] == false {
+            MockResponse::json(
+                400,
+                json!({"error": {"message": "summary endpoint rejected the transcript"}}),
+            )
+        } else {
+            final_text_stream(
+                "Recovered after trimming.",
+                json!({"prompt_tokens": 60, "completion_tokens": 5, "total_tokens": 65}),
+            )
+        }
+    }));
+    let mut config = deepseek_config(&server);
+    config.context_tokens = 8_000;
+    let mut session = Session::new(
+        &ws,
+        ProviderKind::DeepSeek,
+        OpenCodePlan::Go,
+        "deepseek-flash",
+    );
+    for turn in 1..=4 {
+        session.add_user(&format!("inspect file {turn}"));
+        session.add_assistant(ChatMessage::assistant(
+            None,
+            Some("checking".to_owned()),
+            vec![aster::api::ToolCall {
+                id: format!("call_{turn}"),
+                name: "read_file".to_owned(),
+                arguments: format!("{{\"path\":\"file{turn}.rs\"}}"),
+            }],
+        ));
+        session
+            .messages
+            .push(ChatMessage::tool(format!("call_{turn}"), "z".repeat(6_000)));
+        session.add_assistant(ChatMessage::assistant(
+            Some(format!("observed file {turn}")),
+            Some("done".to_owned()),
+            vec![],
+        ));
+    }
+    let before_messages = session.messages.len();
+    let request = TurnRequest {
+        config,
+        paths: paths.clone(),
+        workspace: ws,
+        session,
+        kind: TurnKind::Chat,
+        input: Some("final question".to_owned()),
+    };
+    let report = run_turn(request, auto_approver(), Arc::new(AtomicBool::new(false)));
+    assert_eq!(report.outcome, TurnOutcome::Completed, "{:?}", report.error);
+    assert_eq!(report.deltas, "Recovered after trimming.");
+    assert!(report.session.summary.is_none());
+    assert!(report.session.messages.iter().any(|message| {
+        message
+            .content
+            .as_deref()
+            .is_some_and(|text| text.contains("earlier tool output omitted"))
+    }));
+    assert!(
+        report.session.estimated_tokens() < 8_000,
+        "trimmed session should be back under the budget: {} messages, {} tokens (before {before_messages})",
+        report.session.messages.len(),
+        report.session.estimated_tokens()
+    );
+    report.session.validate().unwrap();
+    assert!(
+        report
+            .notices
+            .iter()
+            .any(|notice| notice.contains("Could not summarise the conversation")),
+        "notices: {:?}",
+        report.notices
+    );
+
+    let requests = server.requests();
+    assert_eq!(
+        requests.len(),
+        2,
+        "failed summary request then streaming answer"
+    );
+    let stream_request = requests[1].json();
+    let wire = stream_request["messages"].as_array().unwrap();
+    assert!(!wire.iter().any(|message| {
+        message["content"]
+            .as_str()
+            .is_some_and(|text| text.starts_with("Summary of earlier conversation"))
+    }));
+    assert_eq!(wire.last().unwrap()["content"], "final question");
+}

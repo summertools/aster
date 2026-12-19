@@ -2,6 +2,84 @@
 
 All notable changes to Aster are documented in this file.
 
+## [0.3.0] — 2026-12-19
+
+A session, mouse, and context-accuracy release.
+
+### Added
+
+- **Top session tabs** — the tab bar lists every open session with its number,
+  sanitised title, and clickable `×` close button, plus `+ New` and `‹`/`›`
+  overflow arrows. Each tab keeps its own session, transcript, scroll position,
+  and input draft.
+  - `/new` and `/fork` now open the result in a new tab; the original
+    conversation stays open. `/tab [n|next|prev]` reports or switches tabs,
+    `/close` closes the current tab (saved sessions remain on disk), and
+    `Ctrl+T`, `Ctrl+N`, `Ctrl+P` open/cycle tabs. Closing the last tab starts a
+    fresh empty session.
+  - `/resume` and `/sessions` switch to an already-open tab, replace a pristine
+    initial tab, or open a new tab otherwise.
+  - Tab creation, switching, and closing are blocked while an agent turn is
+    running so worker events can never land in the wrong session. Tab titles
+    are sanitised before rendering.
+- **Mouse support** (`mouse = true` by default; `aster config set mouse false`
+  disables reporting and restores plain text selection):
+  - Wheel scrolls the transcript (3 lines per tick), info/help overlays,
+    approval preview details, the slash palette, and model/session/theme
+    pickers (themes keep live preview while scrolling).
+  - Click thinking headers to collapse/expand reasoning, tool rows to
+    collapse/expand sanitised details, the header mode badge or input title to
+    toggle BUILD/PLAN, sidebar section headers to open context/changes/status
+    overlays, tabs/`×`/`+ New`/overflow arrows, slash-popup rows to run, picker
+    rows (models/sessions apply immediately; themes preview then apply), and
+    approval dialog action buttons. Clicking outside an overlay closes it.
+  - Hitboxes are rebuilt every frame from the actual rendered layout; terminal
+    mouse capture is restored on exit, signals, and panics. In macOS Terminal,
+    hold Option while dragging to select text.
+- **Accurate 1M context display**
+  - Config schema `config_version = 2`; `context_tokens = 0` now means automatic
+    mode using the real model context window (1,000,000 tokens for DeepSeek and
+    OpenCode presets, and as the fallback for custom ids). Legacy v0.1 configs
+    with `context_tokens = 96000` migrate automatically to `0` with a warning;
+    other explicit budgets are preserved.
+  - Header, sidebar, and `/context` display usage against the real 1M window
+    with precise labels (`<0.01%`, `0.21%`, `1.2%`, `50%`, `95%`) instead of
+    coarse integer rounding.
+  - The session now records a provider-reported baseline (prompt tokens plus the
+    assistant reply) and adds estimated tokens for messages appended since that
+    reply; the local heuristic is used only before the first reply. Baseline
+    measurements reset after compaction, trimming, or forking.
+- **Seamless auto-compaction around 950k**
+  - Automatic mode triggers at 950k tokens (1M window minus 50k headroom);
+    explicit `context_tokens` overrides trigger at 95% of that budget.
+  - Compaction summarises older complete turns (transcript cap raised up to
+    500,000 characters, summary capped at 12,000 characters) and immediately
+    continues the current request in the same turn against the summary plus
+    kept recent turns.
+  - If usage is still above the threshold after summarising, the turn trims
+    deterministically to 60% of the budget before continuing. Failed or empty
+    summaries fall back to trimming old tool outputs, oldest complete turns, and
+    stale reasoning, resetting the measured baseline so the request can proceed.
+
+### Changed
+
+- Config files include `mouse = true` and `config_version = 2`; new configs
+  write `context_tokens = 0` (automatic) instead of `1000000`.
+- Footer, help overlay, `/context`, README, README.zh-CN, and SECURITY describe
+  tabs, mouse interaction, Option+drag selection, accurate 1M usage, and the
+  950k auto-compaction flow.
+- Version bumped to `0.3.0`; release archives in `dist/` rebuilt for
+  `x86_64` (macOS 10.15+) and `aarch64` (macOS 11+).
+
+### Fixed
+
+- Context meters no longer compare against a stale 96k budget or lose
+  provider-reported usage after appending messages; the 1M denominator is used
+  consistently for presets and custom models.
+- Auto-compaction now resets measurements when trimming removes only stale
+  reasoning, and guarantees continuation of the current turn after compaction
+  or fallback trimming.
+
 ## [0.2.0] — 2026-12-19
 
 A major workflow and experience release.

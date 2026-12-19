@@ -5,13 +5,15 @@
 //! module renders it and [`crate::tui`] drives the event loop, which keeps the
 //! state machine straightforward to test.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::Rect;
 
 use crate::agent::{
     call_summary, spawn_turn, wait_for_decision, AgentEvent, ApprovalDecision, Approver,
@@ -65,6 +67,8 @@ pub struct ToolCallView {
 /// One assistant message in the transcript.
 #[derive(Clone, Debug, Default)]
 pub struct AssistantBlock {
+    /// Stable key used for reasoning fold state (session id + message index).
+    pub key: String,
     pub content: String,
     pub reasoning: String,
     pub tool_calls: Vec<ToolCallView>,
@@ -113,6 +117,76 @@ pub struct PendingApproval {
     pub request: ApprovalRequest,
     pub responder: mpsc::SyncSender<ApprovalDecision>,
     pub scroll: usize,
+}
+
+/// Another open session tab (or the active tab's synced snapshot).
+#[derive(Clone, Debug)]
+pub struct OpenTab {
+    pub session: Session,
+    pub blocks: Vec<Block>,
+    pub input: InputEditor,
+    pub scroll_from_bottom: usize,
+    pub follow_bottom: bool,
+}
+
+impl OpenTab {
+    fn from_parts(
+        session: Session,
+        blocks: Vec<Block>,
+        input: InputEditor,
+        scroll_from_bottom: usize,
+        follow_bottom: bool,
+    ) -> Self {
+        Self {
+            session,
+            blocks,
+            input,
+            scroll_from_bottom,
+            follow_bottom,
+        }
+    }
+}
+
+/// A clickable transcript line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TranscriptHit {
+    ToggleReasoning(String),
+    ToggleTool { key: String, default_open: bool },
+}
+
+/// A clickable sidebar section header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SidebarHit {
+    Plan,
+    Changes,
+    Context,
+    Usage,
+}
+
+/// Screen regions recorded by the renderer for mouse interaction. Rebuilt on
+/// every frame so hit testing can never drift from what is on screen.
+#[derive(Clone, Debug, Default)]
+pub struct HitRegions {
+    pub header_mode: Option<Rect>,
+    pub input_title: Option<Rect>,
+    pub tab_hits: Vec<(Rect, usize)>,
+    pub tab_close_hits: Vec<(Rect, usize)>,
+    pub tab_new: Option<Rect>,
+    pub tab_nav: Vec<(Rect, i8)>,
+    pub transcript_hits: Vec<(Rect, TranscriptHit)>,
+    pub sidebar_hits: Vec<(Rect, SidebarHit)>,
+    pub popup_rows: Vec<(Rect, usize)>,
+    pub popup_rect: Option<Rect>,
+    pub overlay_rows: Vec<(Rect, usize)>,
+    pub overlay_rect: Option<Rect>,
+    pub approval_buttons: Vec<(Rect, ApprovalDecision)>,
+}
+
+fn rect_contains(rect: Rect, column: u16, row: u16) -> bool {
+    column >= rect.x
+        && column < rect.x.saturating_add(rect.width)
+        && row >= rect.y
+        && row < rect.y.saturating_add(rect.height)
 }
 
 /// Modal overlays.
@@ -194,7 +268,7 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         name: "context",
         aliases: &[],
         args: "",
-        description: "Monitor context usage, breakdown, and largest messages",
+        description: "Monitor 1M context usage, breakdown, and 950k auto-compaction",
         needs_arg: false,
         takes_args: false,
     },
@@ -210,7 +284,7 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         name: "new",
         aliases: &["clear"],
         args: "[title]",
-        description: "Start a fresh session",
+        description: "Start a fresh session in a new tab",
         needs_arg: false,
         takes_args: true,
     },
@@ -218,9 +292,25 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         name: "fork",
         aliases: &[],
         args: "[title]",
-        description: "Branch this conversation into a new session",
+        description: "Open a forked copy of this conversation in a new tab",
         needs_arg: false,
         takes_args: true,
+    },
+    SlashCommandSpec {
+        name: "tab",
+        aliases: &["tabs"],
+        args: "[n|next|prev]",
+        description: "Show or switch the top session tabs",
+        needs_arg: false,
+        takes_args: true,
+    },
+    SlashCommandSpec {
+        name: "close",
+        aliases: &[],
+        args: "",
+        description: "Close the current tab (saved sessions stay on disk)",
+        needs_arg: false,
+        takes_args: false,
     },
     SlashCommandSpec {
         name: "sessions",
@@ -375,26 +465,52 @@ pub struct App {
     pub pending_submit: Option<String>,
     pub command_selection: usize,
     pub command_dismissed: bool,
+    /// Open session tabs. `tabs[active_tab]` is kept in sync whenever the
+    /// active tab is switched, closed, or a turn finishes.
+    pub tabs: Vec<OpenTab>,
+    pub active_tab: usize,
+    /// Reasoning blocks collapsed by click, keyed by AssistantBlock.key.
+    pub collapsed_reasoning: HashSet<String>,
+    /// Per-tool detail overrides, keyed by "<session id>:<tool call id>".
+    pub tool_detail_overrides: HashMap<String, bool>,
+    /// Mouse hit regions from the most recent rendered frame.
+    pub hit_regions: HitRegions,
 }
 
 impl App {
     /// Create the app from resolved configuration and an optional session to
     /// resume. If no session is supplied, a fresh one is created.
-    pub fn new(config: Config, paths: Paths, workspace: PathBuf, session: Option<Session>) -> Self {
+    pub fn new(
+        mut config: Config,
+        paths: Paths,
+        workspace: PathBuf,
+        session: Option<Session>,
+    ) -> Self {
         let theme = Theme::for_config(config.truecolor, &config.theme);
         let workspace_label = one_line(&compact_workspace_label(&workspace));
-        let mut app = Self {
-            session: Session::new(
+        let (session, blocks) = if let Some(session) = session {
+            config.provider = session.provider;
+            config.opencode_plan = session.opencode_plan;
+            config.model = session.model.clone();
+            let blocks = initial_blocks_for(&session);
+            (session, blocks)
+        } else {
+            let session = Session::new(
                 &workspace,
                 config.provider,
                 config.opencode_plan,
                 &config.model,
-            ),
+            );
+            (session, Vec::new())
+        };
+        let tab = OpenTab::from_parts(session.clone(), blocks.clone(), InputEditor::new(), 0, true);
+        let mut app = Self {
+            session,
             config,
             paths,
             workspace,
             workspace_label,
-            blocks: Vec::new(),
+            blocks,
             input: InputEditor::new(),
             theme,
             sidebar_enabled: true,
@@ -414,12 +530,13 @@ impl App {
             pending_submit: None,
             command_selection: 0,
             command_dismissed: false,
+            tabs: vec![tab],
+            active_tab: 0,
+            collapsed_reasoning: HashSet::new(),
+            tool_detail_overrides: HashMap::new(),
+            hit_regions: HitRegions::default(),
         };
-        if let Some(session) = session {
-            app.apply_session(session, false);
-        } else {
-            app.update_context_estimate();
-        }
+        app.update_context_estimate();
         app
     }
 
@@ -428,8 +545,35 @@ impl App {
     }
 
     /// Context usage percentage (not clamped; can exceed 100 just before auto-compaction).
+    pub fn context_window(&self) -> usize {
+        self.config.context_window()
+    }
+
+    pub fn context_budget(&self) -> usize {
+        self.config.context_budget()
+    }
+
+    /// Integer percentage of the real model context window.
     pub fn context_percent(&self) -> usize {
-        let budget = self.config.context_tokens.max(1) as usize;
+        let window = self.context_window().max(1);
+        (self.context_estimate.saturating_mul(100) / window).min(999)
+    }
+
+    /// Percentage of the model context window in basis points (0.01% units),
+    /// clamped to 0..=10000 for meters and bars.
+    pub fn context_permille(&self) -> usize {
+        let window = self.context_window().max(1);
+        (self.context_estimate.saturating_mul(1000) / window).min(1000)
+    }
+
+    /// Human-friendly percentage with enough precision for large 1M contexts.
+    pub fn context_percent_label(&self) -> String {
+        format_context_percent(self.context_estimate, self.context_window())
+    }
+
+    /// Percentage of the auto-compaction budget (used for warning colors).
+    pub fn context_budget_percent(&self) -> usize {
+        let budget = self.context_budget().max(1);
         (self.context_estimate.saturating_mul(100) / budget).min(999)
     }
 
@@ -456,7 +600,7 @@ impl App {
     pub fn update_context_estimate(&mut self) {
         let local = self.local_context_estimate();
         self.context_local_estimate = local;
-        self.context_estimate = local.max(self.session.last_prompt_tokens as usize);
+        self.context_estimate = self.session.effective_context_tokens(local);
     }
 
     pub fn reset_command_popup(&mut self) {
@@ -733,32 +877,121 @@ impl App {
         self.spawn_worker(TurnKind::Compact, None, None);
     }
 
-    fn apply_session(&mut self, session: Session, save_config: bool) {
+    // -----------------------------------------------------------------------
+    // Session tabs
+    // -----------------------------------------------------------------------
+
+    /// Copy the active in-memory state into its tab slot.
+    pub fn sync_active_to_tabs(&mut self) {
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            tab.session = self.session.clone();
+            tab.blocks = self.blocks.clone();
+            tab.input = self.input.clone();
+            tab.scroll_from_bottom = self.scroll_from_bottom;
+            tab.follow_bottom = self.follow_bottom;
+        }
+    }
+
+    /// Load `tabs[active_tab]` into the active fields.
+    fn load_active_tab(&mut self) {
+        if let Some(tab) = self.tabs.get(self.active_tab) {
+            self.session = tab.session.clone();
+            self.blocks = tab.blocks.clone();
+            self.input = tab.input.clone();
+            self.scroll_from_bottom = tab.scroll_from_bottom;
+            self.follow_bottom = tab.follow_bottom;
+            self.config.provider = self.session.provider;
+            self.config.opencode_plan = self.session.opencode_plan;
+            self.config.model = self.session.model.clone();
+        }
+        self.history_index = None;
+        self.overlay = None;
+        self.pending_approval = None;
+        self.reset_command_popup();
+        self.update_context_estimate();
+    }
+
+    /// Title shown on a tab: the live active title for the current tab, and the
+    /// snapshot title for background tabs.
+    pub fn tab_title(&self, index: usize) -> Option<&str> {
+        if index == self.active_tab {
+            self.session.title.as_deref()
+        } else {
+            self.tabs
+                .get(index)
+                .and_then(|tab| tab.session.title.as_deref())
+        }
+    }
+
+    pub fn display_tab_title(&self, index: usize) -> String {
+        self.tab_title(index)
+            .map(one_line)
+            .filter(|title| !title.is_empty())
+            .unwrap_or_else(|| "New session".to_owned())
+    }
+
+    fn is_pristine_tab(&self) -> bool {
+        self.session.messages.is_empty() && self.session.title.is_none()
+    }
+
+    /// Open a session in a new tab and make it active. Returns false (and
+    /// warns) while a turn is running in the current tab.
+    fn open_tab(&mut self, session: Session, persist_config: bool) -> bool {
+        if self.active.is_some() {
+            self.toast(
+                ToastLevel::Warn,
+                "Agent is running — wait or press Esc before opening another tab.",
+            );
+            return false;
+        }
+        self.sync_active_to_tabs();
+        let blocks = initial_blocks_for(&session);
+        self.tabs.push(OpenTab::from_parts(
+            session,
+            blocks,
+            InputEditor::new(),
+            0,
+            true,
+        ));
+        self.active_tab = self.tabs.len() - 1;
+        self.load_active_tab();
+        if persist_config {
+            self.persist_config();
+        }
+        true
+    }
+
+    /// Replace the current tab's session in place (used when resuming into a
+    /// pristine empty tab).
+    fn replace_active_session(&mut self, session: Session, save_config: bool) {
         self.config.provider = session.provider;
         self.config.opencode_plan = session.opencode_plan;
         self.config.model = session.model.clone();
-        let summary_exists = session.summary.is_some();
+        self.blocks = initial_blocks_for(&session);
         self.session = session;
-        self.blocks = blocks_from_session(&self.session);
-        if summary_exists {
-            self.blocks.insert(
-                0,
-                Block::Notice {
-                    level: NoticeLevel::Info,
-                    text: "Earlier turns were compacted into a summary for the model. Use /status to inspect usage.".to_owned(),
-                },
-            );
-        }
+        self.input = InputEditor::new();
         self.follow_bottom = true;
         self.scroll_from_bottom = 0;
         self.overlay = None;
+        self.pending_approval = None;
+        self.history_index = None;
+        self.reset_command_popup();
         self.update_context_estimate();
+        self.sync_active_to_tabs();
         if save_config {
             self.persist_config();
         }
     }
 
-    fn new_session(&mut self, title: Option<&str>) {
+    /// Create a new session in a new tab and switch to it.
+    pub fn new_tab(&mut self, title: Option<&str>) {
+        if self.active.is_some() {
+            self.toast(
+                ToastLevel::Warn,
+                "Agent is running — wait or press Esc before opening a new tab.",
+            );
+            return;
+        }
         let mut session = Session::new(
             &self.workspace,
             self.config.provider,
@@ -768,21 +1001,151 @@ impl App {
         if let Some(title) = title.map(one_line).filter(|text| !text.is_empty()) {
             session.title = Some(truncate_chars(&title, 72));
         }
-        self.session = session;
-        self.blocks.clear();
-        self.follow_bottom = true;
-        self.scroll_from_bottom = 0;
-        self.overlay = None;
-        self.pending_approval = None;
-        self.reset_command_popup();
-        self.update_context_estimate();
-        match self.session.title.as_deref() {
-            Some(title) => self.toast(ToastLevel::Info, format!("Started a new session: {title}")),
-            None => self.toast(ToastLevel::Info, "Started a new session."),
+        if self.open_tab(session, false) {
+            match self.session.title.as_deref() {
+                Some(title) => self.toast(
+                    ToastLevel::Info,
+                    format!("New tab {} · {title}", self.active_tab + 1),
+                ),
+                None => self.toast(
+                    ToastLevel::Info,
+                    format!("New session in tab {}", self.active_tab + 1),
+                ),
+            }
         }
     }
 
-    /// Branch the current conversation into a new saved session.
+    /// Switch to an open tab by index. Blocked while a turn is running so
+    /// worker events can never land in the wrong session.
+    pub fn switch_tab(&mut self, index: usize) {
+        if index >= self.tabs.len() || index == self.active_tab {
+            return;
+        }
+        if self.active.is_some() {
+            self.toast(
+                ToastLevel::Warn,
+                "Agent is running in this tab — wait or press Esc before switching tabs.",
+            );
+            return;
+        }
+        self.sync_active_to_tabs();
+        self.active_tab = index;
+        self.load_active_tab();
+        self.persist_config();
+        self.toast(
+            ToastLevel::Info,
+            format!(
+                "Tab {} · {}",
+                index + 1,
+                truncate_chars(&self.display_tab_title(index), 48)
+            ),
+        );
+    }
+
+    pub fn switch_relative(&mut self, delta: i8) {
+        if self.tabs.len() < 2 {
+            return;
+        }
+        let len = self.tabs.len() as i32;
+        let next = (self.active_tab as i32 + i32::from(delta)).rem_euclid(len) as usize;
+        self.switch_tab(next);
+    }
+
+    /// Close a tab. Saved sessions remain on disk and can be resumed later. If
+    /// the last tab is closed, a fresh empty session takes its place.
+    pub fn close_tab(&mut self, index: usize) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        if self.active.is_some() {
+            self.toast(
+                ToastLevel::Warn,
+                "Agent is running in this tab — wait or press Esc before closing tabs.",
+            );
+            return;
+        }
+        if self.tabs.len() <= 1 {
+            let session = Session::new(
+                &self.workspace,
+                self.config.provider,
+                self.config.opencode_plan,
+                &self.config.model,
+            );
+            self.active_tab = 0;
+            self.session = session;
+            self.blocks.clear();
+            self.input = InputEditor::new();
+            self.follow_bottom = true;
+            self.scroll_from_bottom = 0;
+            self.overlay = None;
+            self.pending_approval = None;
+            self.history_index = None;
+            self.reset_command_popup();
+            self.update_context_estimate();
+            self.tabs = vec![OpenTab::from_parts(
+                self.session.clone(),
+                self.blocks.clone(),
+                self.input.clone(),
+                0,
+                true,
+            )];
+            self.toast(ToastLevel::Info, "Closed tab · started a fresh session.");
+            return;
+        }
+        self.sync_active_to_tabs();
+        let closing_active = index == self.active_tab;
+        self.tabs.remove(index);
+        if closing_active {
+            if self.active_tab >= self.tabs.len() {
+                self.active_tab = self.tabs.len() - 1;
+            }
+            self.load_active_tab();
+            self.persist_config();
+        } else if index < self.active_tab {
+            self.active_tab -= 1;
+        }
+        self.reset_command_popup();
+        self.toast(
+            ToastLevel::Info,
+            format!(
+                "Closed tab · now on tab {} · {}",
+                self.active_tab + 1,
+                truncate_chars(&self.display_tab_title(self.active_tab), 40)
+            ),
+        );
+    }
+
+    fn handle_tab_command(&mut self, argument: &str) {
+        let arg = argument.trim().to_ascii_lowercase();
+        if arg.is_empty() {
+            self.toast(
+                ToastLevel::Info,
+                format!(
+                    "Tab {} of {} — use /tab <n>, /tab next, /tab prev, or click a tab.",
+                    self.active_tab + 1,
+                    self.tabs.len()
+                ),
+            );
+        } else if arg == "next" || arg == "n" {
+            self.switch_relative(1);
+        } else if arg == "prev" || arg == "previous" || arg == "p" {
+            self.switch_relative(-1);
+        } else if let Ok(number) = arg.parse::<usize>() {
+            if number >= 1 && number <= self.tabs.len() {
+                self.switch_tab(number - 1);
+            } else {
+                self.toast(
+                    ToastLevel::Warn,
+                    format!("No tab {number}; open tabs: 1..{}", self.tabs.len()),
+                );
+            }
+        } else {
+            self.toast(ToastLevel::Warn, "Usage: /tab <n|next|prev>");
+        }
+    }
+
+    /// Branch the current conversation into a new saved session and open it in
+    /// a new tab (the original conversation stays open in its tab).
     fn fork_session(&mut self, title: Option<&str>) {
         if self.active.is_some() {
             self.toast(
@@ -803,8 +1166,12 @@ impl App {
         match store.save(&mut fork) {
             Ok(()) => {
                 let id = fork.id.clone();
-                self.apply_session(fork, false);
-                self.toast(ToastLevel::Info, format!("Forked into {id}"));
+                if self.open_tab(fork, false) {
+                    self.toast(
+                        ToastLevel::Info,
+                        format!("Forked into {id} · tab {}", self.active_tab + 1),
+                    );
+                }
             }
             Err(error) => self.toast(
                 ToastLevel::Error,
@@ -823,7 +1190,10 @@ impl App {
         self.session.touch();
         let store = SessionStore::new(&self.paths.sessions_dir);
         match store.save(&mut self.session) {
-            Ok(()) => self.toast(ToastLevel::Info, format!("Renamed session to: {clean}")),
+            Ok(()) => {
+                self.sync_active_to_tabs();
+                self.toast(ToastLevel::Info, format!("Renamed session to: {clean}"));
+            }
             Err(error) => self.toast(
                 ToastLevel::Error,
                 format!("Could not rename session: {error}"),
@@ -1170,7 +1540,9 @@ impl App {
         let needs_new =
             !matches!(self.blocks.last(), Some(Block::Assistant(block)) if block.streaming);
         if needs_new {
+            let key = format!("{}:live:{}", self.session.id, self.blocks.len());
             self.blocks.push(Block::Assistant(AssistantBlock {
+                key,
                 streaming: true,
                 ..AssistantBlock::default()
             }));
@@ -1301,6 +1673,7 @@ impl App {
         self.follow_bottom = true;
         self.scroll_from_bottom = 0;
         self.update_context_estimate();
+        self.sync_active_to_tabs();
     }
 
     fn finish_without_event(&mut self, message: &str) {
@@ -1329,6 +1702,401 @@ impl App {
     // -----------------------------------------------------------------------
     // Keyboard and paste handling
     // -----------------------------------------------------------------------
+
+    // -----------------------------------------------------------------------
+    // Mouse handling
+    // -----------------------------------------------------------------------
+
+    /// Handle a crossterm mouse event (wheel, left click). All targets come
+    /// from `hit_regions`, which the renderer rebuilds every frame.
+    pub fn handle_mouse(&mut self, mouse: MouseEvent) {
+        match mouse.kind {
+            MouseEventKind::ScrollUp => self.mouse_scroll(-3),
+            MouseEventKind::ScrollDown => self.mouse_scroll(3),
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.mouse_click(mouse.column, mouse.row);
+                // Invalidate hitboxes until the next frame so a double click
+                // arriving before redraw can never activate a stale target.
+                self.hit_regions = HitRegions::default();
+            }
+            _ => {}
+        }
+    }
+
+    fn open_context_overlay(&mut self) {
+        let body = self.context_markdown();
+        self.overlay = Some(Overlay::Info {
+            title: "Context monitor".to_owned(),
+            body,
+            scroll: 0,
+        });
+    }
+
+    fn open_diff_overlay(&mut self) {
+        let body = diff_markdown(&self.session);
+        self.overlay = Some(Overlay::Info {
+            title: "Changed files".to_owned(),
+            body,
+            scroll: 0,
+        });
+    }
+
+    fn open_status_overlay(&mut self) {
+        let body = self.status_markdown();
+        self.overlay = Some(Overlay::Info {
+            title: "Session status".to_owned(),
+            body,
+            scroll: 0,
+        });
+    }
+
+    fn toggle_reasoning_key(&mut self, key: &str) {
+        if !self.collapsed_reasoning.remove(key) {
+            self.collapsed_reasoning.insert(key.to_owned());
+        }
+    }
+
+    fn toggle_tool_key(&mut self, key: &str, default_open: bool) {
+        let current = self
+            .tool_detail_overrides
+            .get(key)
+            .copied()
+            .unwrap_or(default_open);
+        self.tool_detail_overrides.insert(key.to_owned(), !current);
+    }
+
+    fn mouse_scroll(&mut self, delta: i8) {
+        let up = delta < 0;
+        let step = delta.unsigned_abs() as usize;
+        if self.pending_approval.is_some() {
+            if let Some(pending) = &mut self.pending_approval {
+                pending.scroll = if up {
+                    pending.scroll.saturating_sub(step)
+                } else {
+                    pending.scroll.saturating_add(step)
+                };
+            }
+            return;
+        }
+        if let Some(overlay) = self.overlay.take() {
+            match overlay {
+                Overlay::Info {
+                    title,
+                    body,
+                    scroll,
+                } => {
+                    let scroll = if up {
+                        scroll.saturating_sub(step)
+                    } else {
+                        scroll.saturating_add(step)
+                    };
+                    self.overlay = Some(Overlay::Info {
+                        title,
+                        body,
+                        scroll,
+                    });
+                }
+                Overlay::Help => {
+                    if up {
+                        self.overlay = Some(Overlay::Help);
+                    } else {
+                        self.overlay = Some(Overlay::Info {
+                            title: "Help".to_owned(),
+                            body: help_markdown().to_owned(),
+                            scroll: step,
+                        });
+                    }
+                }
+                Overlay::Models {
+                    choices,
+                    selected,
+                    filter,
+                } => {
+                    let visible = filtered_model_indices(&choices, &filter);
+                    let selected = if visible.is_empty() {
+                        selected
+                    } else if up {
+                        selected.saturating_sub(step)
+                    } else {
+                        (selected + step).min(visible.len() - 1)
+                    };
+                    self.overlay = Some(Overlay::Models {
+                        choices,
+                        selected,
+                        filter,
+                    });
+                }
+                Overlay::Sessions { sessions, selected } => {
+                    let selected = if sessions.is_empty() {
+                        selected
+                    } else if up {
+                        selected.saturating_sub(step)
+                    } else {
+                        (selected + step).min(sessions.len() - 1)
+                    };
+                    self.overlay = Some(Overlay::Sessions { sessions, selected });
+                }
+                Overlay::Themes { selected, original } => {
+                    let selected = if up {
+                        selected.saturating_sub(step)
+                    } else {
+                        (selected + step).min(theme::THEMES.len() - 1)
+                    };
+                    let id = theme::THEMES[selected].id;
+                    self.theme = Theme::for_config(self.config.truecolor, id);
+                    self.overlay = Some(Overlay::Themes { selected, original });
+                }
+                other @ Overlay::KeyInput { .. } => self.overlay = Some(other),
+            }
+            return;
+        }
+        if let Some(popup) = self.slash_popup() {
+            let len = popup.matches.len();
+            self.command_selection = if up {
+                popup.selected.saturating_sub(step.min(3))
+            } else {
+                (popup.selected + step.min(3)).min(len - 1)
+            };
+            return;
+        }
+        if up {
+            self.scroll_up(step);
+        } else {
+            self.scroll_down(step);
+        }
+    }
+
+    fn mouse_click(&mut self, column: u16, row: u16) {
+        if self.pending_approval.is_some() {
+            let decision = self
+                .hit_regions
+                .approval_buttons
+                .iter()
+                .find(|(rect, _)| rect_contains(*rect, column, row))
+                .map(|(_, decision)| *decision);
+            if let Some(decision) = decision {
+                self.answer_approval(decision);
+            }
+            return;
+        }
+        if self.overlay.is_some() {
+            self.mouse_click_overlay(column, row);
+            return;
+        }
+        // Slash-command rows: clicking a row highlights and runs that command.
+        // Clicking anywhere outside the popup dismisses it and lets the click
+        // continue to whatever was underneath.
+        if let Some(popup) = self.slash_popup() {
+            let hit = self
+                .hit_regions
+                .popup_rows
+                .iter()
+                .find(|(rect, _)| rect_contains(*rect, column, row))
+                .map(|(_, index)| *index);
+            if let Some(index) = hit {
+                if index < popup.matches.len() {
+                    self.command_selection = index;
+                    if let Some(clicked) = self.slash_popup() {
+                        self.accept_slash_popup(&clicked, true);
+                    }
+                }
+                return;
+            }
+            if self
+                .hit_regions
+                .popup_rect
+                .is_some_and(|rect| rect_contains(rect, column, row))
+            {
+                return;
+            }
+            self.command_dismissed = true;
+        }
+        if self
+            .hit_regions
+            .header_mode
+            .is_some_and(|rect| rect_contains(rect, column, row))
+            || self
+                .hit_regions
+                .input_title
+                .is_some_and(|rect| rect_contains(rect, column, row))
+        {
+            self.toggle_mode();
+            return;
+        }
+        let tab_close = self
+            .hit_regions
+            .tab_close_hits
+            .iter()
+            .find(|(rect, _)| rect_contains(*rect, column, row))
+            .map(|(_, index)| *index);
+        if let Some(index) = tab_close {
+            self.close_tab(index);
+            return;
+        }
+        let tab_hit = self
+            .hit_regions
+            .tab_hits
+            .iter()
+            .find(|(rect, _)| rect_contains(*rect, column, row))
+            .map(|(_, index)| *index);
+        if let Some(index) = tab_hit {
+            self.switch_tab(index);
+            return;
+        }
+        if self
+            .hit_regions
+            .tab_new
+            .is_some_and(|rect| rect_contains(rect, column, row))
+        {
+            self.new_tab(None);
+            return;
+        }
+        let nav = self
+            .hit_regions
+            .tab_nav
+            .iter()
+            .find(|(rect, _)| rect_contains(*rect, column, row))
+            .map(|(_, dir)| *dir);
+        if let Some(dir) = nav {
+            self.switch_relative(dir);
+            return;
+        }
+        let sidebar_hit = self
+            .hit_regions
+            .sidebar_hits
+            .iter()
+            .find(|(rect, _)| rect_contains(*rect, column, row))
+            .map(|(_, hit)| *hit);
+        if let Some(hit) = sidebar_hit {
+            match hit {
+                SidebarHit::Plan | SidebarHit::Usage => self.open_status_overlay(),
+                SidebarHit::Changes => self.open_diff_overlay(),
+                SidebarHit::Context => self.open_context_overlay(),
+            }
+            return;
+        }
+        let transcript_hit = self
+            .hit_regions
+            .transcript_hits
+            .iter()
+            .find(|(rect, _)| rect_contains(*rect, column, row))
+            .map(|(_, hit)| hit.clone());
+        if let Some(hit) = transcript_hit {
+            match hit {
+                TranscriptHit::ToggleReasoning(key) => self.toggle_reasoning_key(&key),
+                TranscriptHit::ToggleTool { key, default_open } => {
+                    self.toggle_tool_key(&key, default_open)
+                }
+            }
+        }
+    }
+
+    fn mouse_click_overlay(&mut self, column: u16, row: u16) {
+        let Some(overlay) = self.overlay.take() else {
+            return;
+        };
+        let clicked_row = self
+            .hit_regions
+            .overlay_rows
+            .iter()
+            .find(|(rect, _)| rect_contains(*rect, column, row))
+            .map(|(_, index)| *index);
+        let inside = self
+            .hit_regions
+            .overlay_rect
+            .is_some_and(|rect| rect_contains(rect, column, row));
+        match overlay {
+            Overlay::Models {
+                choices,
+                selected,
+                filter,
+            } => {
+                if let Some(index) = clicked_row {
+                    if index < choices.len() {
+                        let choice = choices[index].clone();
+                        self.apply_model_choice(choice);
+                        return;
+                    }
+                }
+                if inside {
+                    self.overlay = Some(Overlay::Models {
+                        choices,
+                        selected,
+                        filter,
+                    });
+                }
+            }
+            Overlay::Sessions { sessions, selected } => {
+                if let Some(index) = clicked_row {
+                    if let Some(summary) = sessions.get(index) {
+                        let id = summary.id.clone();
+                        self.resume_session(&id);
+                        return;
+                    }
+                }
+                if inside {
+                    self.overlay = Some(Overlay::Sessions { sessions, selected });
+                }
+            }
+            Overlay::Themes { selected, original } => {
+                if let Some(index) = clicked_row {
+                    if index < theme::THEMES.len() {
+                        if index == selected {
+                            let id = theme::THEMES[index].id;
+                            self.config.theme = id.to_owned();
+                            self.theme = Theme::for_config(self.config.truecolor, id);
+                            self.persist_config();
+                            self.update_context_estimate();
+                            self.toast(
+                                ToastLevel::Info,
+                                format!("Theme: {}", self.theme.display_name),
+                            );
+                        } else {
+                            let id = theme::THEMES[index].id;
+                            self.theme = Theme::for_config(self.config.truecolor, id);
+                            self.overlay = Some(Overlay::Themes {
+                                selected: index,
+                                original,
+                            });
+                        }
+                    }
+                } else if !inside {
+                    self.theme = Theme::for_config(self.config.truecolor, &original);
+                } else {
+                    self.overlay = Some(Overlay::Themes { selected, original });
+                }
+            }
+            Overlay::Info {
+                title,
+                body,
+                scroll,
+            } => {
+                if inside {
+                    self.overlay = Some(Overlay::Info {
+                        title,
+                        body,
+                        scroll,
+                    });
+                }
+            }
+            Overlay::Help => {
+                if inside {
+                    self.overlay = Some(Overlay::Help);
+                }
+            }
+            Overlay::KeyInput {
+                provider,
+                value,
+                error,
+            } => {
+                self.overlay = Some(Overlay::KeyInput {
+                    provider,
+                    value,
+                    error,
+                });
+            }
+        }
+    }
 
     /// Handle one key press.
     pub fn handle_key(&mut self, key: KeyEvent) {
@@ -1374,6 +2142,18 @@ impl App {
                     "Sidebar hidden."
                 },
             );
+            return;
+        }
+        if ctrl && matches!(key.code, KeyCode::Char('t') | KeyCode::Char('T')) {
+            self.new_tab(None);
+            return;
+        }
+        if ctrl && matches!(key.code, KeyCode::Char('n') | KeyCode::Char('N')) {
+            self.switch_relative(1);
+            return;
+        }
+        if ctrl && matches!(key.code, KeyCode::Char('p') | KeyCode::Char('P')) {
+            self.switch_relative(-1);
             return;
         }
         // Slash-command guidance takes precedence over history and mode keys.
@@ -1935,22 +2715,17 @@ impl App {
             "plan" => self.set_mode(Mode::Plan),
             "build" => self.set_mode(Mode::Build),
             "compact" => self.start_compact(),
-            "context" => {
-                let body = self.context_markdown();
-                self.overlay = Some(Overlay::Info {
-                    title: "Context monitor".to_owned(),
-                    body,
-                    scroll: 0,
-                });
-            }
+            "context" => self.open_context_overlay(),
             "new" | "clear" => {
                 let title = (!argument.is_empty()).then_some(argument);
-                self.new_session(title);
+                self.new_tab(title);
             }
             "fork" => {
                 let title = (!argument.is_empty()).then_some(argument);
                 self.fork_session(title);
             }
+            "close" => self.close_tab(self.active_tab),
+            "tab" => self.handle_tab_command(argument),
             "rename" => {
                 if argument.is_empty() {
                     self.toast(ToastLevel::Warn, "Usage: /rename <new title>");
@@ -1997,22 +2772,8 @@ impl App {
                     self.start_turn();
                 }
             }
-            "diff" => {
-                let body = diff_markdown(&self.session);
-                self.overlay = Some(Overlay::Info {
-                    title: "Changed files".to_owned(),
-                    body,
-                    scroll: 0,
-                });
-            }
-            "status" => {
-                let body = self.status_markdown();
-                self.overlay = Some(Overlay::Info {
-                    title: "Session status".to_owned(),
-                    body,
-                    scroll: 0,
-                });
-            }
+            "diff" => self.open_diff_overlay(),
+            "status" => self.open_status_overlay(),
             "connect" | "auth" | "login" => {
                 self.pending_submit = None;
                 self.open_key_input(self.config.provider, None);
@@ -2035,14 +2796,16 @@ impl App {
 
     /// Markdown shown by `/context`: a transparent monitor of context usage.
     pub fn context_markdown(&self) -> String {
-        let budget = self.config.context_tokens.max(1) as usize;
+        let window = self.context_window();
+        let budget = self.context_budget();
         let used = self.context_estimate;
         let local = self.context_local_estimate;
         let actual = self.session.last_prompt_tokens as usize;
-        let percent = self.context_percent();
-        let remaining = budget.saturating_sub(used);
-        let threshold = budget.saturating_mul(3) / 4;
-        let bar = context_bar_text(percent, 26, false);
+        let label = self.context_percent_label();
+        let budget_percent = self.context_budget_percent();
+        let remaining = window.saturating_sub(used);
+        let threshold = self.config.compaction_threshold();
+        let bar = context_bar_permille(self.context_permille(), 26, false);
         let workspace = Workspace::new(&self.workspace).ok();
         let instructions = workspace.as_ref().and_then(load_project_instructions);
         let (system_tokens, tools_tokens, instruction_tokens, tool_count) =
@@ -2090,11 +2853,24 @@ impl App {
             .count();
         let tool_results = self.session.messages.iter().filter(|m| m.is_tool()).count();
 
+        let baseline = self.session.context_baseline_tokens as usize;
+        let baseline_messages = self.session.context_baseline_messages;
+        let appended_since = if baseline > 0 && baseline_messages <= self.session.messages.len() {
+            let tokens: usize = self.session.messages[baseline_messages..]
+                .iter()
+                .map(crate::api::ChatMessage::estimated_tokens)
+                .sum();
+            Some((self.session.messages.len() - baseline_messages, tokens))
+        } else {
+            None
+        };
+
         let mut out = String::from("# Context monitor\n\n");
         out.push_str(&format!(
-            "`{bar}` **{percent}%** used\n\n- **Effective usage**: {} / {} tokens · {} free\n",
+            "`{bar}` **{label}** of the {} context window used\n\n- **Effective usage**: {} / {} tokens (context window) · {} free\n",
+            format_context_amount(window),
             format_context_amount(used),
-            format_context_amount(budget),
+            format_context_amount(window),
             format_context_amount(remaining)
         ));
         out.push_str(&format!(
@@ -2105,16 +2881,26 @@ impl App {
                 "not available yet".to_owned()
             }
         ));
+        let baseline_line = match appended_since {
+            Some((count, tokens)) if baseline > 0 => format!(
+                "{} tokens measured + {} token(s) from {} newer message(s)",
+                format_context_amount(used.saturating_sub(tokens)),
+                format_context_amount(tokens),
+                count
+            ),
+            _ => "none — using the local heuristic until the first provider reply".to_owned(),
+        };
+        out.push_str(&format!("- **Measured baseline**: {baseline_line}\n"));
         out.push_str(&format!(
-            "- **Local next-request estimate**: {} tokens\n",
+            "- **Local next-request estimate**: {} tokens (system + tools + messages + summary + plan)\n",
             format_context_amount(local)
         ));
         out.push_str(&format!(
             "- **Effective source**: {}\n",
-            if actual > 0 {
-                "larger of provider usage and local heuristic"
+            if baseline > 0 && appended_since.is_some() {
+                "provider-reported prompt tokens + estimated tokens appended since that reply"
             } else {
-                "local heuristic until the first reply"
+                "local heuristic until the first provider reply"
             }
         ));
         out.push_str("\n## Local breakdown\n\n");
@@ -2156,14 +2942,24 @@ impl App {
         ));
         out.push_str("\n## Auto-compaction\n\n");
         out.push_str(&format!(
-            "- Triggers at 75% of the budget = {} tokens; current usage is {percent}%.\n",
-            format_context_amount(threshold)
-        ));
-        out.push_str("- Older complete turns are summarised; recent turns stay verbatim. If summarising fails, old tool outputs are trimmed safely.\n");
-        out.push_str(&format!(
-            "- Budget: {} tokens. Change it with `aster config set context_tokens <n>` or edit config.toml. DeepSeek V4.1 models use a 1M-token context window by default.\n",
+            "- Triggers at {} tokens (95% of the {} budget); current budget usage is {budget_percent}%, window usage is {label}.\n",
+            format_context_amount(threshold),
             format_context_amount(budget)
         ));
+        out.push_str("- When the limit is reached, older complete turns are summarised and the current request continues automatically on the compacted history. If summarising fails, old tool outputs and old turns are trimmed safely so the request can still proceed.\n");
+        out.push_str(&format!(
+            "- Context window: {} tokens ({} / `{}`). Auto-compaction budget: {} tokens{}.\n",
+            format_context_amount(window),
+            provider_label(self.config.provider, self.config.opencode_plan),
+            self.config.model,
+            format_context_amount(budget),
+            if self.config.context_tokens == 0 {
+                " (automatic: 1M window minus 50k headroom = 950k trigger)"
+            } else {
+                " (explicit `context_tokens` override; trigger at 95%)"
+            }
+        ));
+        out.push_str("- Change an explicit budget with `aster config set context_tokens <n>`; set it to `0` to return to automatic 1M context.\n");
         out.push_str("\n## Largest messages\n\n");
         let mut ranked: Vec<(usize, usize)> = self
             .session
@@ -2316,8 +3112,26 @@ impl App {
         match store.resolve(spec) {
             Ok(session) => {
                 let id = session.id.clone();
-                self.apply_session(session, true);
-                self.toast(ToastLevel::Info, format!("Resumed {id}."));
+                if let Some(existing) = self.tabs.iter().position(|tab| tab.session.id == id) {
+                    if existing != self.active_tab {
+                        self.switch_tab(existing);
+                    } else {
+                        self.overlay = None;
+                    }
+                    self.overlay = None;
+                    self.toast(
+                        ToastLevel::Info,
+                        format!("Resumed {id} · tab {}", existing + 1),
+                    );
+                } else if self.is_pristine_tab() {
+                    self.replace_active_session(session, true);
+                    self.toast(ToastLevel::Info, format!("Resumed {id}."));
+                } else if self.open_tab(session, true) {
+                    self.toast(
+                        ToastLevel::Info,
+                        format!("Resumed {id} · tab {}", self.active_tab + 1),
+                    );
+                }
             }
             Err(error) => self.toast(ToastLevel::Error, error.to_string()),
         }
@@ -2365,16 +3179,18 @@ impl App {
             out.push_str(&format!("- **Forked from** `{parent}`\n"));
         }
         out.push_str(&format!(
-            "- **Context** {}% · {} / {} tokens (local estimate {}, last actual {}) — see `/context`\n",
-            self.context_percent(),
+            "- **Context** {} · {} / {} tokens in the {} window (last prompt {}, local estimate {}, auto-compact at {}) — see `/context`\n",
+            self.context_percent_label(),
             format_context_amount(self.context_estimate),
-            format_context_amount(self.config.context_tokens as usize),
-            format_context_amount(self.context_local_estimate),
+            format_context_amount(self.context_window()),
+            format_context_amount(self.context_window()),
             if self.session.last_prompt_tokens > 0 {
                 format_context_amount(self.session.last_prompt_tokens as usize)
             } else {
                 "n/a".to_owned()
-            }
+            },
+            format_context_amount(self.context_local_estimate),
+            format_context_amount(self.config.compaction_threshold()),
         ));
         let usage = &self.session.usage;
         out.push_str(&format!(
@@ -2421,15 +3237,15 @@ impl App {
 // Pure helpers (also used by the renderer and tests)
 // ---------------------------------------------------------------------------
 
-/// Draw a compact context-usage bar. Filled cells use ceiling rounding so any
-/// non-zero usage is visible.
-pub fn context_bar_text(percent: usize, width: usize, ascii: bool) -> String {
+/// Draw a compact context-usage bar from permille (0..=1000). Filled cells
+/// use ceiling rounding so any non-zero usage is visible.
+pub fn context_bar_permille(permille: usize, width: usize, ascii: bool) -> String {
     let width = width.max(1);
-    let clamped = percent.min(100);
+    let clamped = permille.min(1000);
     let filled = if clamped == 0 {
         0
     } else {
-        ((clamped * width).div_ceil(100)).min(width)
+        (clamped * width).div_ceil(1000).min(width)
     };
     let (full, empty) = if ascii { ('#', '-') } else { ('█', '░') };
     let mut out = String::new();
@@ -2437,6 +3253,30 @@ pub fn context_bar_text(percent: usize, width: usize, ascii: bool) -> String {
         out.push(if index < filled { full } else { empty });
     }
     out
+}
+
+/// Draw a context-usage bar from a whole percentage.
+pub fn context_bar_text(percent: usize, width: usize, ascii: bool) -> String {
+    context_bar_permille(percent.saturating_mul(10), width, ascii)
+}
+
+/// Percentage label for a token count relative to a context window. Small
+/// values keep precision (0.21%, <0.01%) instead of rounding to 0%.
+pub fn format_context_percent(used: usize, window: usize) -> String {
+    let window = window.max(1);
+    if used == 0 {
+        return "0%".to_owned();
+    }
+    let ratio = used as f64 * 100.0 / window as f64;
+    if ratio < 0.01 {
+        "<0.01%".to_owned()
+    } else if ratio < 1.0 {
+        format!("{ratio:.2}%")
+    } else if ratio < 10.0 {
+        format!("{ratio:.1}%")
+    } else {
+        format!("{ratio:.0}%")
+    }
 }
 
 /// Compact token count for context meters, e.g. `1M`, `460k`, `12k`, `1.5k`.
@@ -2491,12 +3331,29 @@ pub fn format_tokens(count: u64) -> String {
     }
 }
 
+/// Build the initial transcript for a session, including a short notice when
+/// the session carries a compacted summary.
+pub fn initial_blocks_for(session: &Session) -> Vec<Block> {
+    let mut blocks = blocks_from_session(session);
+    if session.summary.is_some() {
+        blocks.insert(
+            0,
+            Block::Notice {
+                level: NoticeLevel::Info,
+                text: "Earlier turns were compacted into a summary for the model. Use /status or /context to inspect it."
+                    .to_owned(),
+            },
+        );
+    }
+    blocks
+}
+
 /// Map persisted messages to display blocks.
 pub fn blocks_from_session(session: &Session) -> Vec<Block> {
     use std::collections::HashMap;
     let mut blocks: Vec<Block> = Vec::new();
     let mut tool_positions: HashMap<String, (usize, usize)> = HashMap::new();
-    for message in &session.messages {
+    for (message_index, message) in session.messages.iter().enumerate() {
         match message.role.as_str() {
             "user" => {
                 blocks.push(Block::User {
@@ -2528,6 +3385,7 @@ pub fn blocks_from_session(session: &Session) -> Vec<Block> {
                     continue;
                 }
                 blocks.push(Block::Assistant(AssistantBlock {
+                    key: format!("{}:msg:{}", session.id, message_index),
                     content,
                     reasoning,
                     tool_calls,
@@ -2619,17 +3477,20 @@ pub fn help_markdown() -> &'static str {
 - `Enter` send · `Ctrl+J` or `Alt+Enter` newline · `Ctrl+C` clear input, cancel, or quit\n\
 - `Esc` cancel the running turn · in legacy ASK mode: `y` allow once · `a` allow that tool for this turn · `n`/`Esc` deny\n\
 - `PgUp` / `PgDn` scroll the transcript · `Ctrl+Home` / `Ctrl+End` jump · `Ctrl+B` toggle the sidebar\n\
+- `Ctrl+T` new session tab · `Ctrl+N` / `Ctrl+P` next / previous tab · clicking tabs and `+ New` works too\n\
 - `↑` / `↓` browse input history for single-line input\n\
-- `Ctrl+U` delete to line start · `Ctrl+K` delete to line end · `Ctrl+W` delete previous word\n\n\
+- `Ctrl+U` delete to line start · `Ctrl+K` delete to line end · `Ctrl+W` delete previous word\n\
+- **Mouse** — wheel scrolls history or overlays; click thinking labels, tool rows, the mode badge, sidebar section headers, tabs, and overlay rows; in macOS Terminal hold Option while dragging to select text\n\n\
 ## Commands\n\
 - `/model [id]` pick a model (DeepSeek, OpenCode Go, OpenCode pay-as-you-go) or set an id\n\
 - `/provider <deepseek|opencode> [go|payg]` switch provider or OpenCode plan\n\
 - `/theme [name]` preview and switch built-in themes (One Atom Dark, One Light, GitHub, Catppuccin, Tokyo Night, Dracula, Nord, Gruvbox, Rosé Pine, Monokai)\n\
 - `/mode [build|plan|ask]` show or set the mode; `/plan` and `/build` switch directly\n\
-- `/context` monitor context usage, provider-reported tokens, local breakdown, and largest messages\n\
+- `/context` monitor accurate 1M context usage, provider-reported tokens, local breakdown, auto-compaction at ~950k, and largest messages\n\
 - `/compact` summarise earlier turns to free context\n\
-- `/new [title]` start a fresh session · `/fork [title]` branch this conversation into a new session\n\
-- `/rename <title>` rename this session · `/sessions` resume a saved session · `/resume <id|latest>`\n\
+- `/new [title]` open a fresh session in a new tab · `/fork [title]` branch this conversation into a new tab\n\
+- `/tab [n|next|prev]` list or switch tabs · `/close` close the current tab (saved sessions stay on disk)\n\
+- `/rename <title>` rename this session · `/sessions` resume a saved session in a tab · `/resume <id|latest>`\n\
 - `/export [path]` export this session as Markdown inside the workspace\n\
 - `/init` ask Aster to analyse the project and write AGENTS.md (BUILD mode)\n\
 - `/status` session, mode, theme, usage, plan, and changes · `/diff` changed files\n\
@@ -3037,11 +3898,17 @@ mod tests {
             Some("looking at files".to_owned()),
             vec![],
         ));
-        app.session.last_prompt_tokens = 500_000;
+        app.session.record_response_context(500_000, 0);
         app.blocks = blocks_from_session(&app.session);
         app.update_context_estimate();
-        assert_eq!(app.config.context_tokens, 1_000_000);
+        assert_eq!(
+            app.config.context_tokens, 0,
+            "automatic 1M context by default"
+        );
+        assert_eq!(app.context_window(), 1_000_000);
+        assert_eq!(app.config.compaction_threshold(), 950_000);
         assert_eq!(app.context_percent(), 50);
+        assert_eq!(app.context_percent_label(), "50%");
         assert_eq!(app.context_estimate, 500_000);
         let original_id = app.session.id.clone();
 
@@ -3074,7 +3941,7 @@ mod tests {
         assert!(text.contains("explain the project"));
         assert!(text.contains("It is a small demo."));
 
-        app.session.last_prompt_tokens = 500_000;
+        app.session.record_response_context(500_000, 0);
         app.update_context_estimate();
         app.input.set_text("/context");
         app.start_turn();
@@ -3086,7 +3953,9 @@ mod tests {
                 assert!(body.contains("500k"));
                 assert!(body.contains("Largest messages"));
                 assert!(body.contains("Auto-compaction"));
-                assert!(body.contains("DeepSeek"));
+                assert!(body.contains("Triggers at 950k tokens"));
+                assert!(body.contains("Context window: 1M tokens (OpenCode Go"));
+                assert!(body.contains("automatic: 1M window minus 50k headroom = 950k trigger"));
             }
             _ => panic!("expected context overlay"),
         }
@@ -3119,5 +3988,210 @@ mod tests {
         assert_eq!(format_context_amount(12_000), "12k");
         assert_eq!(format_context_amount(1_000_000), "1M");
         assert_eq!(format_context_amount(1_050_000), "1.05M");
+        assert_eq!(format_context_percent(0, 1_000_000), "0%");
+        assert_eq!(format_context_percent(50, 1_000_000), "<0.01%");
+        assert_eq!(format_context_percent(2_100, 1_000_000), "0.21%");
+        assert_eq!(format_context_percent(500_000, 1_000_000), "50%");
+        assert_eq!(format_context_percent(950_000, 1_000_000), "95%");
+    }
+
+    #[test]
+    fn measured_context_baseline_stays_precise_on_the_1m_window() {
+        let (_dir, mut app) = new_test_app();
+        app.session.add_user("hello");
+        app.session
+            .add_assistant(ChatMessage::assistant(Some("hi".to_owned()), None, vec![]));
+        app.session.record_response_context(2_100, 0);
+        app.update_context_estimate();
+        assert_eq!(app.context_estimate, 2_100);
+        assert_eq!(app.context_window(), 1_000_000);
+        assert_eq!(app.context_percent(), 0);
+        assert_eq!(app.context_percent_label(), "0.21%");
+        assert_eq!(app.context_budget_percent(), 0);
+
+        // Appending a new user message adds its estimate on top of the
+        // provider-reported baseline instead of discarding it.
+        app.session.add_user("second question with some words");
+        app.update_context_estimate();
+        let appended = app.session.messages.last().unwrap().estimated_tokens();
+        assert_eq!(app.context_estimate, 2_100 + appended);
+        assert!(app.context_percent_label().ends_with('%'));
+    }
+
+    #[test]
+    fn session_tabs_preserve_drafts_and_handle_new_switch_close_shortcuts() {
+        let (_dir, mut app) = new_test_app();
+        app.session.add_user("first question");
+        app.session.add_assistant(ChatMessage::assistant(
+            Some("first answer".to_owned()),
+            None,
+            vec![],
+        ));
+        app.blocks = blocks_from_session(&app.session);
+        app.input.set_text("draft one");
+
+        app.new_tab(Some("Second"));
+        assert_eq!(app.tabs.len(), 2);
+        assert_eq!(app.active_tab, 1);
+        assert_eq!(app.session.title.as_deref(), Some("Second"));
+        assert!(app.input.is_empty());
+        app.session.add_user("second question");
+        app.input.set_text("draft two");
+
+        // Switching tabs swaps sessions, transcripts, and input drafts.
+        app.switch_tab(0);
+        assert_eq!(app.active_tab, 0);
+        assert_eq!(app.input.text(), "draft one");
+        assert_eq!(app.session.messages.len(), 2);
+        assert!(matches!(
+            app.blocks.first(),
+            Some(Block::User { text }) if text == "first question"
+        ));
+        app.switch_tab(1);
+        assert_eq!(app.active_tab, 1);
+        assert_eq!(app.input.text(), "draft two");
+        assert_eq!(app.session.messages.len(), 1);
+        assert_eq!(
+            app.session.messages[0].content.as_deref(),
+            Some("second question")
+        );
+
+        // /tab switches by number and by relative direction.
+        app.input.set_text("/tab 1");
+        app.start_turn();
+        assert_eq!(app.active_tab, 0);
+        app.input.set_text("/tab next");
+        app.start_turn();
+        assert_eq!(app.active_tab, 1);
+        app.input.set_text("/tab prev");
+        app.start_turn();
+        assert_eq!(app.active_tab, 0);
+        app.input.set_text("/tab 9");
+        app.start_turn();
+        assert!(app.toast.as_ref().unwrap().text.contains("No tab 9"));
+        app.input.set_text("/tab");
+        app.start_turn();
+        assert!(app.toast.as_ref().unwrap().text.contains("Tab 1 of 2"));
+
+        // Keyboard shortcuts: Ctrl+N / Ctrl+P cycle, Ctrl+T opens a new tab.
+        app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL));
+        assert_eq!(app.active_tab, 1);
+        app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+        assert_eq!(app.active_tab, 0);
+        app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
+        assert_eq!(app.tabs.len(), 3);
+        assert_eq!(app.active_tab, 2);
+
+        // /close closes the active tab and returns to the previous one.
+        app.input.set_text("/close");
+        app.start_turn();
+        assert_eq!(app.tabs.len(), 2);
+        assert_eq!(app.active_tab, 1);
+        assert_eq!(app.session.title.as_deref(), Some("Second"));
+
+        // Closing an inactive tab keeps the active tab intact.
+        app.close_tab(0);
+        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(app.active_tab, 0);
+        assert_eq!(app.session.title.as_deref(), Some("Second"));
+
+        // Closing the last tab starts a fresh session in its place.
+        app.close_tab(0);
+        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(app.active_tab, 0);
+        assert!(app.session.messages.is_empty());
+        assert!(app.input.is_empty());
+    }
+
+    #[test]
+    fn tabs_are_protected_while_an_agent_turn_is_running() {
+        let (_dir, mut app) = new_test_app();
+        app.new_tab(Some("Second"));
+        let (_tx, rx) = mpsc::channel();
+        app.active = Some(ActiveTurn {
+            rx,
+            cancel: Arc::new(AtomicBool::new(false)),
+            started: Instant::now(),
+            last_activity: Instant::now(),
+            step: 1,
+            kind: TurnKind::Chat,
+            cancelling: false,
+            worker: None,
+            notices: Vec::new(),
+            input_backup: None,
+        });
+        let before_ids: Vec<String> = app.tabs.iter().map(|tab| tab.session.id.clone()).collect();
+        app.new_tab(None);
+        app.switch_tab(0);
+        app.switch_relative(-1);
+        app.close_tab(1);
+        app.close_tab(0);
+        assert_eq!(app.tabs.len(), 2);
+        assert_eq!(app.active_tab, 1);
+        let after_ids: Vec<String> = app.tabs.iter().map(|tab| tab.session.id.clone()).collect();
+        assert_eq!(before_ids, after_ids);
+        assert!(app
+            .toast
+            .as_ref()
+            .unwrap()
+            .text
+            .contains("Agent is running"));
+        app.active = None;
+    }
+
+    #[test]
+    fn resume_reuses_pristine_tab_opens_tabs_and_switches_existing_tabs() {
+        let (_dir, mut app) = new_test_app();
+        let store = SessionStore::new(&app.paths.sessions_dir);
+        let workspace = app.workspace.clone();
+        let mut a = Session::new(
+            &workspace,
+            ProviderKind::DeepSeek,
+            OpenCodePlan::Go,
+            "deepseek-flash",
+        );
+        a.add_user("alpha question");
+        a.add_assistant(ChatMessage::assistant(
+            Some("alpha answer".to_owned()),
+            None,
+            vec![],
+        ));
+        store.save(&mut a).unwrap();
+        let mut b = Session::new(
+            &workspace,
+            ProviderKind::DeepSeek,
+            OpenCodePlan::Go,
+            "deepseek-flash",
+        );
+        b.add_user("beta question");
+        store.save(&mut b).unwrap();
+
+        // A pristine tab is replaced in place rather than duplicated.
+        app.resume_session(&a.id);
+        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(app.session.id, a.id);
+        assert_eq!(app.blocks.len(), 2);
+
+        // Resuming another saved session from a non-empty tab opens a new tab.
+        app.resume_session(&b.id);
+        assert_eq!(app.tabs.len(), 2);
+        assert_eq!(app.active_tab, 1);
+        assert_eq!(app.session.id, b.id);
+
+        // Resuming a session already open in a tab switches to that tab.
+        app.resume_session(&a.id);
+        assert_eq!(app.tabs.len(), 2);
+        assert_eq!(app.active_tab, 0);
+        assert_eq!(app.session.id, a.id);
+
+        // Forking keeps the original tab open and adds a new active tab.
+        app.input.set_text("/fork Forked branch");
+        app.start_turn();
+        assert_eq!(app.tabs.len(), 3);
+        assert_eq!(app.active_tab, 2);
+        assert_ne!(app.session.id, a.id);
+        assert_eq!(app.session.parent_id.as_deref(), Some(a.id.as_str()));
+        assert_eq!(app.session.title.as_deref(), Some("Forked branch"));
+        assert_eq!(app.tabs[0].session.id, a.id);
     }
 }

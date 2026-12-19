@@ -15,14 +15,18 @@ needs no Node.js, Bun, or Python runtime, and talks to two providers directly:
 
 It streams answers into a polished `ratatui` interface, reads and edits files,
 searches code, runs sandboxed shell commands, maintains a visible plan,
-monitors and compacts long conversations, and saves resumable or forked sessions
-as private files. The default **BUILD** mode works autonomously without
-permission prompts, **PLAN** mode is read-only, and `Tab` switches between them.
-Everything in the UI is defensive by default: untrusted model, file, and command
-output never reaches your terminal as raw escape sequences.
+monitors and compacts long conversations, keeps multiple sessions open in a top
+tab bar, and saves resumable or forked sessions as private files. The default
+**BUILD** mode works autonomously without permission prompts, **PLAN** mode is
+read-only, and `Tab` switches between them. The mouse wheel scrolls history and
+clicks toggle thinking, tool details, modes, sidebar sections, tabs, pickers,
+and approval buttons. Everything in the UI is defensive by default: untrusted
+model, file, and command output never reaches your terminal as raw escape
+sequences.
 
 ```text
- ◆ aster │ DeepSeek · deepseek-flash   BUILD   ~/projects/demo   $0.0011  ·  ctx ░░░░░░   0% 2.2k/1M
+ 1 New session ×  2 Refactor auth ×                                              + New
+ ◆ aster │ DeepSeek · deepseek-flash   BUILD   ~/projects/demo   $0.0011  ·  ctx ░░░░░░   0.22% 2.2k/1M
 ╭───────────────────────────────────────────────────────────────────────────╮╭ session ────────────────────╮
 │  You                                                                      ││  PLAN                       │
 │ ▌ create tui-note.txt                                                     ││   No plan yet.              │
@@ -34,7 +38,7 @@ output never reaches your terminal as raw escape sequences.
 │                                                                           ││                             │
 │  ◆ aster                                                                  ││  ────────────────────────── │
 │ Created tui-note.txt from the TUI.                                        ││  CONTEXT                    │
-│                                                                           ││   ░░░░░░░░   0%             │
+│                                                                           ││   ░░░░░░░░   0.22%          │
 │                                                                           ││   2.2k/1M tokens            │
 │                                                                           ││   last reply 80 actual      │
 │                                                                           ││  USAGE                      │
@@ -46,7 +50,7 @@ output never reaches your terminal as raw escape sequences.
 ╭ BUILD · auto tools · sandboxed ──────────────────────────────────────────────────────────────────────────╮
 │ Ask Aster to build, fix, or explain…   type / for commands                                               │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────╯
- Enter send · Tab Build/Plan · / commands · Ctrl+J newline · PgUp/PgDn scroll · /help
+ Enter send · Tab Build/Plan · / commands · Ctrl+T new tab · PgUp/PgDn scroll · /help
 ```
 
 ## Why Aster?
@@ -63,9 +67,10 @@ Aster takes a different route, inspired by the focused Rust terminal tools of
   TLS (no OpenSSL, no system Node/Bun/Python), and automatic 256-colour theme
   conversion for Terminal.app.
 - **A complete agent**, not a chat wrapper: streaming tool-calling loop, file
-  tools, code search, planning, BUILD/PLAN modes, context monitoring and
-  compaction, persistent/forkable sessions, themes, and a scriptable headless
-  mode.
+  tools, code search, planning, BUILD/PLAN modes, accurate 1M context
+  monitoring with seamless auto-compaction around 950k tokens, session tabs,
+  mouse interaction, persistent/forkable sessions, themes, and a scriptable
+  headless mode.
 - **Defensive engineering**: workspace confinement, symlink-escape checks,
   `.git` protection, a macOS Seatbelt sandbox for shell commands, environment
   secret scrubbing, HTTPS-only endpoints, redirect refusal, API-key redaction,
@@ -127,23 +132,53 @@ Aster takes a different route, inspired by the focused Rust terminal tools of
     Catppuccin Mocha, Tokyo Night, Dracula, Nord, Gruvbox Dark, Rosé Pine, and
     Monokai. `/theme` opens a picker with live preview; every theme converts to
     256 colours automatically and respects `NO_COLOR`.
-- **Context monitoring for 1M-token models**
-  - Default `context_tokens = 1_000_000`; auto-compaction triggers at 75%.
-  - Tracks provider-reported prompt tokens from the last reply plus a local
-    heuristic (system prompt, tools, messages, summary, plan), and displays the
-    higher of the two.
+- **Session tabs**
+  - The top bar shows every open session with its number, sanitised title, and
+    a clickable `×` close button, plus `+ New` and `‹`/`›` overflow navigation.
+  - `/new` and `/fork` open their result in a new tab; `/tab [n|next|prev]`,
+    `/close`, `Ctrl+T`, `Ctrl+N`, and `Ctrl+P` manage tabs; `/resume` switches
+    to an already-open tab or opens one.
+  - Each tab keeps its own transcript, scroll position, and input draft.
+    Creating, switching, or closing tabs is blocked while a turn is running so
+    worker output can never land in the wrong session.
+- **Mouse support** (enabled by default, `mouse = false` to opt out)
+  - Wheel scrolls the transcript, overlays, pickers, slash palette, and
+    approval details.
+  - Click thinking headers and tool rows to collapse or expand details; click
+    the header mode badge or input title to toggle BUILD/PLAN; click sidebar
+    section headers to open context/changes/status overlays; click tab titles,
+    `×`, `+ New`, and overflow arrows; click picker rows, slash commands, and
+    approval buttons.
+  - On macOS Terminal, hold **Option** while dragging to select text while
+    mouse reporting is active.
+- **Accurate 1M context monitoring and seamless auto-compaction**
+  - Aster uses the real model context window (1,000,000 tokens for DeepSeek and
+    OpenCode presets, and as the fallback for custom ids) as the denominator,
+    with `context_tokens = 0` meaning automatic. Legacy v0.1 configs with
+    `context_tokens = 96000` migrate automatically.
+  - Auto-compaction triggers at **950k** tokens in automatic mode (50k
+    headroom); an explicit `context_tokens` override triggers at 95% of that
+    budget while still displaying usage against the real 1M window.
+  - Effective usage is the provider-reported prompt baseline from the last
+    reply plus estimated tokens appended since then (or a local heuristic
+    before the first reply), so the meter stays accurate across tool steps and
+    new messages.
   - Header meter, sidebar CONTEXT section, and `/context` detail overlay with
-    component breakdown, threshold, and the five largest messages.
+    effective usage, measured baseline, component breakdown, trigger threshold,
+    and the five largest messages. Compaction summarises older turns and
+    continues the current request in the same turn; if the summary fails or is
+    not enough, old tool outputs and turns are trimmed automatically.
 - **More complete agent and session commands**
-  - `/new [title]`, `/fork [title]`, `/rename <title>`, `/sessions`,
-    `/resume <id|latest>`, `/export [path]`, `/init`, `/compact`, `/context`,
-    `/retry`, `/status`, `/diff`, and more.
+  - `/new [title]`, `/fork [title]`, `/tab [n|next|prev]`, `/close`,
+    `/rename <title>`, `/sessions`, `/resume <id|latest>`, `/export [path]`,
+    `/init`, `/compact`, `/context`, `/retry`, `/status`, `/diff`, and more.
   - CLI `aster sessions fork <id|latest> [--title TITLE]`.
 - **Polished ratatui TUI**
-  - Streaming Markdown, optional visible reasoning, tool cards with status and
-    failure excerpts, mode-coloured input frame, approval dialog (ASK mode),
-    model picker with live filtering, session picker, theme picker, help and
-    info overlays, masked API-key onboarding.
+  - Top session tabs with hitboxes, streaming Markdown, collapsible thinking
+    and tool details, tool cards with status and failure excerpts, mode-coloured
+    input frame, approval dialog (ASK mode) with clickable buttons, model picker
+    with live filtering, session picker, theme picker, help and info overlays,
+    masked API-key onboarding.
 - **Agent tools** — `read_file`, `write_file`, `edit_file`, `list_dir`,
   `find_files`, `search_text`, `run_command`, and `update_plan`.
 - **Reliability** — SSE parsing tolerant of split chunks, gateways that omit
@@ -162,10 +197,14 @@ Aster takes a different route, inspired by the focused Rust terminal tools of
 | Windows | Not supported yet | The code has partial `cfg` guards but is untested |
 
 Terminal requirements: UTF-8 locale, minimum 58×16 cells (the sidebar appears
-at 104+ columns and hides automatically on narrow terminals), and a 256-colour
-or truecolor terminal. `COLORTERM=truecolor` selects RGB palettes; otherwise
-Aster converts every theme to its nearest xterm 256-colour palette. Setting
-`NO_COLOR` switches to a modifier-based monochrome theme.
+at 104+ columns and when the main area has at least 19 rows, roughly 25+
+terminal rows including the tab bar and input; it hides automatically on
+narrow or short terminals), and a 256-colour or truecolor terminal.
+`COLORTERM=truecolor` selects RGB palettes; otherwise Aster converts every theme
+to its nearest xterm 256-colour palette. Setting `NO_COLOR` switches to a
+modifier-based monochrome theme. Mouse reporting is enabled by default and can
+be turned off with `aster config set mouse false`; with it on, hold **Option**
+while dragging in macOS Terminal to select text.
 
 ## Installation
 
@@ -174,8 +213,8 @@ Aster converts every theme to its nearest xterm 256-colour palette. Setting
 Release archives and checksums are included in [`dist/`](dist):
 
 ```text
-dist/aster-v0.2.0-macos-x86_64.tar.gz     macOS 10.15+ · Intel
-dist/aster-v0.2.0-macos-aarch64.tar.gz    macOS 11+   · Apple Silicon
+dist/aster-v0.3.0-macos-x86_64.tar.gz     macOS 10.15+ · Intel
+dist/aster-v0.3.0-macos-aarch64.tar.gz    macOS 11+   · Apple Silicon
 dist/SHA256SUMS
 ```
 
@@ -207,7 +246,7 @@ Manual installation works too:
 ```sh
 cd dist
 shasum -a 256 -c SHA256SUMS
-tar -xzf aster-v0.2.0-macos-x86_64.tar.gz
+tar -xzf aster-v0.3.0-macos-x86_64.tar.gz
 mkdir -p ~/.local/bin && mv aster ~/.local/bin/aster
 aster --version
 ```
@@ -311,8 +350,10 @@ Inside the TUI, type a request and press `Enter`. Example prompts:
 Aster starts in **BUILD** mode: it edits files and runs sandboxed commands
 without interrupting you. Press `Tab` at any time to switch to **PLAN**
 (read-only planning), and `Tab` again to return to BUILD. Type `/` to see the
-command palette, `/theme` to change colours, and `/context` to inspect context
-usage.
+command palette, `/theme` to change colours, and `/context` to inspect accurate
+1M context usage. `Ctrl+T`, `/new`, or clicking `+ New` opens another session
+tab; click a tab or use `Ctrl+N`/`Ctrl+P` to switch. The mouse wheel scrolls the
+transcript, and clicking thinking labels or tool rows folds details.
 
 ## Providers and API details
 
@@ -384,20 +425,27 @@ usage.
 
 Run `aster` or `aster chat`. Main areas:
 
+- **Tab bar** — the top row lists open sessions as `N title ×` tabs, with `+ New`
+  on the right and `‹`/`›` overflow arrows when there are more tabs than fit.
+  The active tab is highlighted and uses the live session title; background
+  tabs keep their own session, transcript, scroll position, and input draft.
 - **Header** — provider · model, mode badge (`BUILD` / `PLAN` / `ASK`),
   workspace, last cost (or tokens), and the live context meter
-  (`bar · percent · used/budget`).
-- **Transcript** — user messages, streamed agent Markdown, optional reasoning
-  (`thinking`), tool cards, notices, and errors.
-- **Sidebar** — visible at 104+ columns and 19+ rows: `PLAN`, `CHANGES`,
-  `CONTEXT` (bar, used/budget, provider-reported `last reply`), and `USAGE`
-  (requests, tokens, cache, reasoning, cost). Toggle with `Ctrl+B`.
+  (`bar · percent · used/1M window`).
+- **Transcript** — user messages, streamed agent Markdown, collapsible
+  reasoning (`thinking`), tool cards with clickable detail rows, notices, and
+  errors.
+- **Sidebar** — visible at 104+ columns when the main area has 19+ rows (about
+  25+ terminal rows): `PLAN`, `CHANGES`, `CONTEXT` (bar, used/1M window,
+  provider-reported `last reply actual`), and `USAGE` (requests, tokens, cache,
+  reasoning, cost). Toggle with `Ctrl+B`; click a section header to open its
+  overlay.
 - **Command palette** — opens above the input while typing `/`; shows matching
-  commands, argument hints, and descriptions.
+  commands, argument hints, and descriptions. Clicking a row runs it.
 - **Input** — multi-line editor with grapheme-aware cursor movement, bracketed
   paste, wrapping, history, and a mode-coloured frame titled with the active
   mode and its meaning (`BUILD · auto tools · sandboxed`, `PLAN · read-only
-  planning`, or `ASK · ask before changes`).
+  planning`, or `ASK · ask before changes`). Clicking the title toggles mode.
 - **Footer** — contextual hints, spinner with elapsed time, transient toasts,
   or a scrolled indicator.
 
@@ -416,16 +464,42 @@ Run `aster` or `aster chat`. Main areas:
 | `PgUp` / `PgDn` | Scroll the transcript by a page |
 | `Ctrl+Home` / `Ctrl+End` | Jump to the top / back to the latest output |
 | `Ctrl+B` | Toggle the sidebar |
+| `Ctrl+T` | Open a new session tab (blocked while a turn is running) |
+| `Ctrl+N` / `Ctrl+P` | Switch to the next / previous tab |
 | `Ctrl+A` / `Ctrl+E` | Start / end of the current line |
 | `Ctrl+U` / `Ctrl+K` / `Ctrl+W` | Delete to line start / line end / previous word |
 | `Alt+B` / `Alt+F` or `Ctrl+←` / `Ctrl+→` | Move by word |
 
 In overlays: `↑`/`↓` move or preview, `PgUp`/`PgDn` page, `Enter` confirm,
-`Esc` cancel/close. In model picker, type to filter. In theme picker, moving
-previews the theme live and `Esc` restores the original theme. In optional ASK
-mode, the approval dialog uses `y` allow once, `a` allow that tool for the rest
-of the current turn, `n`/`Esc` deny, `↑`/`↓`/`PgUp`/`PgDn` scroll the preview,
-and `Ctrl+C` cancels the whole turn.
+`Esc` cancel/close; clicking a session or model row selects and applies it,
+and clicking outside closes the overlay. In the model picker, type to filter.
+In the theme picker, moving previews the theme live, clicking a row previews it
+and clicking the selected row applies it, and `Esc` restores the original
+theme. In optional ASK mode, the approval dialog uses `y` allow once,
+`a` allow that tool for the rest of the current turn, `n`/`Esc` deny,
+`↑`/`↓`/`PgUp`/`PgDn` scroll the preview, and `Ctrl+C` cancels the whole turn;
+the three action buttons are also clickable.
+
+### Mouse
+
+Mouse reporting is enabled by default (`mouse = true` in `config.toml`).
+Scroll events and left clicks are matched against hitboxes rebuilt every frame
+from what is actually on screen:
+
+- **Wheel** scrolls the transcript (three lines per tick), info/help overlays,
+  approval preview details, and moves the selection in the slash palette,
+  model/session/theme pickers, and theme preview.
+- **Click** a tab title to switch, `×` to close it, `+ New` to create a tab, and
+  `‹`/`›` to move through hidden tabs. Closing a tab never deletes the saved
+  session on disk; closing the last tab starts a fresh empty session.
+- **Click** thinking headers or tool rows to collapse/expand details, the
+  header mode badge or input title to toggle BUILD/PLAN, sidebar section
+  headers to open context/changes/status overlays, and overlay rows to select,
+  preview, or run.
+- On macOS Terminal, hold **Option** while dragging to select and copy text
+  while mouse reporting is active. Set `mouse = false` (or `aster config set
+  mouse false`) to restore plain terminal selection and disable click/wheel
+  handling entirely.
 
 ### Slash-command palette
 
@@ -446,10 +520,12 @@ while keeping your text; a second `Esc` clears the input.
 | `/theme [name]` | Open the theme picker with live preview, or switch by name/id |
 | `/mode [build\|plan\|ask]` | Show or set the mode (`Tab` toggles BUILD/PLAN) |
 | `/plan` · `/build` | Switch directly to PLAN or BUILD |
-| `/context` | Open the context monitor (usage, breakdown, largest messages) |
+| `/context` | Open the accurate 1M context monitor (effective usage, baseline, breakdown, 950k threshold, largest messages) |
 | `/compact` | Summarise earlier turns to free context |
-| `/new [title]` | Start a fresh session |
-| `/fork [title]` | Branch this conversation into a new session with a fresh id |
+| `/new [title]` | Start a fresh session in a new tab |
+| `/fork [title]` | Branch this conversation into a new session with a fresh id and open it in a new tab |
+| `/tab [n\|next\|prev]` | Show tab status or switch to a tab by number / relative direction |
+| `/close` | Close the current tab (saved sessions remain on disk) |
 | `/rename <title>` | Rename and persist the current session |
 | `/sessions` | Open the session resume picker |
 | `/resume <id\|latest>` | Resume a session directly |
@@ -508,32 +584,49 @@ automatically to xterm 256-colour palettes when truecolor is unavailable:
 
 ## Context monitoring
 
-- DeepSeek `deepseek-flash` and `deepseek-v4-pro` default to a **1M-token
-  context window**; bundled OpenCode presets are 1M as well, and the default
-  `context_tokens` budget is `1_000_000` (configurable 8,000–4,000,000).
-- Aster tracks two measurements:
-  - **Provider-reported prompt tokens** from the last completed model response
-    (the most accurate figure).
-  - **Local next-request estimate** from the system prompt (including
-    `AGENTS.md`), tool schemas, messages, compaction summary, and plan.
-  - Effective usage is the larger of the two. After compaction or trimming, the
-    provider-reported baseline resets until the next reply.
-- Where to see it:
-  - **Header**: colored mini bar, percentage, and `used/budget` (for example
-    `ctx ░░░░░░   0% 2.2k/1M`).
-  - **Sidebar CONTEXT**: 8-cell bar with percent, used/budget tokens, and
-    `last reply N actual` once a reply has arrived.
-  - **`/context`**: a detailed monitor with effective usage, provider vs. local
-    source, system/instructions/tools/conversation/summary/plan breakdown,
-    auto-compaction threshold, and the five largest messages with role, index,
-    estimated tokens, and a preview.
-- **Auto-compaction** runs before a request when effective usage exceeds 75% of
-  the budget (750k with the default 1M budget):
-  - Older turns before a user-message boundary are summarised by a quiet
-    non-thinking request (up to 12,000 characters) and replaced by one system
-    summary message; recent turns remain verbatim.
-  - If summarising fails, Aster trims old tool outputs and then drops the oldest
-    complete user turns while keeping tool-call/result pairing valid.
+- **Real window, automatic budget.** DeepSeek and bundled OpenCode presets
+  have a **1,000,000-token context window** (custom ids fall back to the same 1M
+  window). The default `context_tokens = 0` means *automatic*: the budget is
+  the real model window and auto-compaction triggers at **950k tokens** (50k
+  headroom for the current request and reply). Setting an explicit
+  `context_tokens` (8,000–4,000,000) uses that as the budget and triggers at
+  95% of it; the meter denominator still reflects the real 1M window.
+- **Legacy config migration.** v0.1 configs with the old default
+  `context_tokens = 96000` and no `config_version = 2` are migrated
+  automatically to `0` (automatic 1M) with a warning; any other explicit budget
+  is preserved.
+- **Accurate measurement.** Aster tracks:
+  - **Measured baseline** — provider-reported prompt tokens from the last
+    completed model response, plus the assistant reply that followed and
+    estimated tokens for every message appended since that reply. This keeps
+    the reading accurate even after tool results or new user messages.
+  - **Local next-request estimate** — system prompt (including `AGENTS.md`),
+    tool schemas, messages, compaction summary, and plan — used until the first
+    provider reply and shown as a breakdown in `/context`.
+  - After compaction, trimming, or forking, the measured baseline resets until
+    the next reply.
+- **Where to see it:**
+  - **Header**: colored mini bar, precise percentage of the 1M window (for
+    example `0.22%`, `41%`), and `used/1M` (`2.2k/1M`).
+  - **Sidebar CONTEXT**: 8-cell bar with the same percentage, `used/1M tokens`,
+    and `last reply N actual` once a reply has arrived.
+  - **`/context`**: effective usage out of 1M, provider-reported last reply,
+    measured baseline plus newer-message tokens, effective source, local
+    next-request estimate, system/instructions/tools/conversation/summary/plan
+    breakdown, the auto-compaction trigger and current budget usage, and the
+    five largest messages with role, index, estimated tokens, and a preview.
+- **Auto-compaction** runs before a request when effective usage exceeds the
+  threshold (950k in automatic mode, 95% of an explicit budget):
+  - Older complete turns before a user-message boundary are summarised by a
+    quiet non-thinking request (transcript up to 500,000 characters, summary up
+    to 12,000 characters) and replaced by one system summary message; recent
+    turns are kept verbatim. The current request then **continues in the same
+    turn** against the compacted history.
+  - If the session is still over the limit after summarising, or if the
+    summary request fails or returns nothing, Aster trims old tool outputs,
+    drops the oldest complete user turns while keeping tool-call/result pairing
+    valid, and strips old reasoning, resetting the measured baseline so the
+    turn can continue safely.
   - `/compact` forces summarisation when there is more than one user turn.
 - Token estimates are conservative for non-ASCII text; provider usage is the
   authoritative measurement after each reply.
@@ -557,7 +650,7 @@ aster run --resume latest "now update the README for that change"
 
 ```json
 {
-  "version": "0.2.0",
+  "version": "0.3.0",
   "session_id": "ses_…",
   "provider": "deepseek",
   "opencode_plan": "go",
@@ -653,11 +746,21 @@ can run. Tool results are bounded before being returned to the model
   changed-file ledger, compaction summary, usage/cost totals, provider-reported
   `last_prompt_tokens`, and an optional `parent_id` for forks. API keys are
   never stored. Empty sessions are not listed.
+- **Open tabs** — creating a session with `/new`, `Ctrl+T`, `+ New`, or a
+  pristine startup opens a tab; `/tab [n|next|prev]` and `Ctrl+N`/`Ctrl+P`
+  switch tabs. Each tab keeps its own transcript, scroll offset, and input
+  draft. Definitions are sanitised before display; creating, switching, or
+  closing tabs is blocked while a turn is running so worker events always
+  belong to the visible session. Closing a tab never deletes its saved JSON;
+  closing the last tab starts a fresh session.
 - **Fork** (`/fork [title]` or `aster sessions fork <id|latest> [--title …]`)
   creates a new session with a fresh id, copies the conversation, plan,
   compaction summary, and change ledger, resets usage/context counters, and
-  records the parent id. The TUI switches to the fork immediately; the original
-  session stays untouched.
+  records the parent id. In the TUI the fork opens in a **new tab** immediately;
+  the original conversation stays open in its own tab and untouched.
+- **Resume** (`/resume <id|latest>` or `/sessions`) switches to the tab if that
+  session is already open, replaces a pristine empty tab in place, or otherwise
+  opens a new tab.
 - **Rename** (`/rename <title>`) updates the title and saves it.
 - **Export** (`/export [path]`) writes a Markdown transcript inside the
   workspace (same path confinement as file tools); tool outputs use safe fences,
@@ -698,18 +801,22 @@ show_reasoning = true
 max_steps = 32                   # 1..=100 tool/response steps per turn
 max_retries = 3                  # 0..=8 retries for 429/5xx before output
 command_timeout_secs = 120       # 1..=3600 default shell timeout
-context_tokens = 1000000         # 8000..=4000000 compaction/context budget (1M default)
+config_version = 2               # internal schema version (migrations)
+context_tokens = 0               # 0 = automatic 1M window (950k trigger); or 8000..=4000000 override (95% trigger)
 max_tool_output = 24000          # 1000..=200000 characters returned to the model
 max_tokens = 0                   # 0 = provider default; otherwise 256..=393216
 sandbox = "auto"                 # auto | off (Seatbelt on macOS)
+mouse = true                     # mouse wheel + click; false restores plain selection
 truecolor = "auto"               # auto | on | off (256-colour fallback)
 ```
 
 Invalid or missing fields fall back safely with a warning; out-of-range numbers
 are clamped. Legacy `mode = "auto"` loads as BUILD and `mode = "readonly"` loads
-as PLAN. Unknown themes warn and fall back to `one-atom-dark`. Update one value
-at a time with `aster config set <key> <value>`, or edit the file and run
-`aster doctor`.
+as PLAN. Legacy v0.1 `context_tokens = 96000` (without `config_version = 2`)
+migrates to `0` = automatic 1M window, with auto-compaction triggering at 950k;
+use `aster config set context_tokens 0` to return to automatic mode at any time.
+Unknown themes warn and fall back to `one-atom-dark`. Update one value at a time
+with `aster config set <key> <value>`, or edit the file and run `aster doctor`.
 
 ### Credentials
 
@@ -751,9 +858,12 @@ See [SECURITY.md](SECURITY.md) for the full threat model. Highlights:
   sessions.
 - **Network** — HTTPS-only (loopback HTTP excepted), no redirects, no embedded
   URL credentials, bounded responses.
-- **Terminal safety** — all rendered model/file/tool text passes through escape,
-  control-character, and bidi-override sanitisation. Terminal state is restored
-  on exit, errors, signals, and main-thread panics; worker panics are caught.
+- **Terminal safety** — all rendered model/file/tool text (including tab
+  titles) passes through escape, control-character, and bidi-override
+  sanitisation. Terminal state, including mouse capture, is restored on exit,
+  errors, signals, and main-thread panics; worker panics are caught. Mouse
+  events only hit server-rendered regions; set `mouse = false` to disable mouse
+  reporting.
 - **Process hygiene** — commands get their own process group; timeout,
   cancellation, `SIGINT`/`SIGTERM`/`SIGHUP`, and TUI quit all kill the group
   rather than orphaning children.
@@ -776,24 +886,28 @@ The test suite includes:
   execution, shell policy, environment scrubbing, process-group timeouts, the
   real macOS Seatbelt profile, theme palettes and RGB→256 conversion, slash
   command filtering/completion, theme preview/commit/revert, BUILD↔PLAN
-  toggling, fork/rename/export, and context helpers.
+  toggling, session tabs and active-turn guards, fork/rename/export, mouse
+  click/wheel hit-testing, 1M context helpers, legacy config migration, and
+  precise context labels.
 - Integration tests against a local mock HTTP/1.1 server covering DeepSeek
   streaming tool calls and reasoning replay, OpenCode headers and billing
   metadata, retries with `Retry-After`, key redaction, incomplete streams,
   truncated tool calls, BUILD executing without approvals, PLAN blocking
   hallucinated mutations, optional ASK denial and per-turn approval, read-only
-  tool lists, automatic compaction, provider prompt-token tracking,
-  cancellation, CLI JSON/streaming output, CLI fork and resume, SIGINT child
-  cleanup, and `doctor`/`models --refresh`.
+  tool lists, automatic compaction at the 950k 1M-window trigger and fallback
+  trimming when summarisation fails (both continuing the same turn),
+  provider prompt-token baselines, cancellation, CLI JSON/streaming output,
+  CLI fork and resume, SIGINT child cleanup, and `doctor`/`models --refresh`.
 - Renderer tests at sizes from 20×8 to 140×40 for welcome, transcript, sidebar,
-  busy/scrolled footers, approval dialogs, slash-command popup, model/session/
-  theme pickers, masked key input, context monitor, and info modals across
-  truecolor, 256-colour, and monochrome themes.
+  busy/scrolled footers, tab bar and overflow navigation, approval dialogs,
+  slash-command popup, model/session/theme pickers, masked key input, context
+  monitor, and info modals across truecolor, 256-colour, and monochrome themes.
 
-A real PTY smoke test with a mock provider verifies welcome rendering, `/`
-guidance and filtering, BUILD auto-execution, theme live preview, `Ctrl+J`
-multi-line input, `Tab` BUILD↔PLAN toggling with persisted config, `/context`,
-`/fork`, `/rename`, `/export`, `/sessions`, `/new`, cancellation with `Esc`,
+A real PTY smoke test with a mock provider verifies welcome and tab-bar
+rendering, `/` guidance and filtering, BUILD auto-execution, theme live preview,
+`Ctrl+J` multi-line input, `Tab` BUILD↔PLAN toggling with persisted config,
+accurate `/context`, `/fork`, `/rename`, `/export`, `/sessions`, `/new`, `/tab`,
+`/close` and live tabs, SGR mouse wheel/click handling, cancellation with `Esc`,
 resume, and `/quit`.
 
 ## Project layout
@@ -819,13 +933,13 @@ src/
   markdown.rs    Markdown/plain rendering with display-width wrapping
   theme.rs       11 RGB themes, automatic 256-colour conversion, NO_COLOR
   input.rs       grapheme-aware multi-line input editor
-  app.rs         TUI state machine, slash palette, overlays, context monitor, key handling
-  ui.rs          ratatui rendering
+  app.rs         TUI state machine, session tabs, slash palette, overlays, context monitor, key/mouse handling
+  ui.rs          ratatui rendering, tab bar, hit regions for mouse interaction
   tui.rs         terminal lifecycle, signals, event loop
   sanitize.rs    terminal/bidi sanitisation and truncation
 tests/
   integration.rs mock HTTP server + end-to-end agent/CLI tests
-dist/            prebuilt macOS v0.2.0 archives and SHA256SUMS
+dist/            prebuilt macOS v0.3.0 archives and SHA256SUMS
 scripts/         release build script
 ```
 
@@ -849,8 +963,9 @@ scripts/         release build script
 - **OpenCode free-tier models** are restricted to the official OpenCode client
   and cannot be used by Aster.
 - **Model catalogues change**; bundled presets are a snapshot. Use
-  `aster models --refresh` and `/model <id>` for newer ids. Custom model ids use
-  the configured `context_tokens` budget (1M by default).
+  `aster models --refresh` and `/model <id>` for newer ids. Custom model ids
+  use the 1M fallback context window; set an explicit `context_tokens` if your
+  gateway model has a smaller window.
 - **Cancellation while waiting for a slow model** takes effect when the next
   stream chunk arrives (or the request ends); commands cancel within one polling
   interval and kill their process group.

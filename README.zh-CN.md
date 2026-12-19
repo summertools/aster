@@ -12,13 +12,16 @@
 - **OpenCode Console 网关** — OpenCode **Go** 订阅与 **按量付费（pay-as-you-go）**
 
 它提供完整的 `ratatui` 终端界面：流式 Markdown、文件读写与精确编辑、代码搜索、
-带 macOS Seatbelt 沙箱的 Shell 命令、可见任务计划、上下文监控与自动压缩、可恢复与
-可分叉（fork）的私有会话。默认 **BUILD** 模式无需权限询问即可自主执行，**PLAN**
-模式只读规划，**Tab** 一键切换。所有模型、文件与命令输出中的终端转义序列和双向控制
-字符都会被清理，不会破坏你的终端。
+带 macOS Seatbelt 沙箱的 Shell 命令、可见任务计划、精确的 1M 上下文监控与约 950k
+触发的无缝自动压缩、顶部多会话标签页、鼠标交互、可恢复与可分叉（fork）的私有会话。
+默认 **BUILD** 模式无需权限询问即可自主执行，**PLAN** 模式只读规划，**Tab** 一键
+切换。鼠标滚轮浏览历史，点击可折叠/展开思考与工具详情、切换模式、打开侧边栏浮层、
+切换标签与选择器。所有模型、文件与命令输出中的终端转义序列和双向控制字符都会被
+清理，不会破坏你的终端。
 
 ```text
- ◆ aster │ DeepSeek · deepseek-flash   BUILD   ~/projects/demo   $0.0011  ·  ctx ░░░░░░   0% 2.2k/1M
+ 1 New session ×  2 Refactor auth ×                                              + New
+ ◆ aster │ DeepSeek · deepseek-flash   BUILD   ~/projects/demo   $0.0011  ·  ctx ░░░░░░   0.22% 2.2k/1M
 ╭───────────────────────────────────────────────────────────────────────────╮╭ session ────────────────────╮
 │  You                                                                      ││  PLAN                       │
 │ ▌ create tui-note.txt                                                     ││   No plan yet.              │
@@ -30,7 +33,7 @@
 │                                                                           ││                             │
 │  ◆ aster                                                                  ││  ────────────────────────── │
 │ Created tui-note.txt from the TUI.                                        ││  CONTEXT                    │
-│                                                                           ││   ░░░░░░░░   0%             │
+│                                                                           ││   ░░░░░░░░   0.22%          │
 │                                                                           ││   2.2k/1M tokens            │
 │                                                                           ││   last reply 80 actual      │
 │                                                                           ││  USAGE                      │
@@ -42,7 +45,7 @@
 ╭ BUILD · auto tools · sandboxed ──────────────────────────────────────────────────────────────────────────╮
 │ Ask Aster to build, fix, or explain…   type / for commands                                               │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────╯
- Enter send · Tab Build/Plan · / commands · Ctrl+J newline · PgUp/PgDn scroll · /help
+ Enter send · Tab Build/Plan · / commands · Ctrl+T new tab · PgUp/PgDn scroll · /help
 ```
 
 ## 为什么做 Aster
@@ -57,8 +60,8 @@ Aster 参考 [summertools](https://github.com/orgs/summertools/repositories) 的
 - **单个 Rust 原生二进制**：最低 macOS 10.15 部署目标，内置 rustls（不依赖
   OpenSSL / Node / Bun / Python），所有主题自动转换到 Terminal.app 可用的 256 色。
 - **完整 Agent，而非聊天壳**：流式工具调用循环、文件工具、代码搜索、任务计划、
-  BUILD/PLAN 模式、上下文监控与压缩、持久化/可 fork 会话、内置主题、可脚本化的
-  一次性执行模式。
+  BUILD/PLAN 模式、精确的 1M 上下文监控与 950k 无缝自动压缩、会话标签页、鼠标交互、
+  持久化/可 fork 会话、内置主题、可脚本化的一次性执行模式。
 - **默认防御式设计**：工作区路径隔离、符号链接逃逸拦截、`.git` 保护、macOS
   Seatbelt 命令沙箱、环境变量密钥清理、强制 HTTPS、禁止重定向、API Key 脱敏与
   终端转义序列清理。
@@ -96,20 +99,40 @@ Aster 参考 [summertools](https://github.com/orgs/summertools/repositories) 的
     Catppuccin Mocha、Tokyo Night、Dracula、Nord、Gruvbox Dark、Rosé Pine、
     Monokai。`/theme` 打开带**实时预览**的主题选择器；每套主题自动转换为 256 色
     回退并尊重 `NO_COLOR`。
-- **面向 1M 模型的上下文监控**
-  - 默认 `context_tokens = 1_000_000`，自动压缩阈值为 75%（750k）。
-  - 同时记录 **Provider 上报的真实 prompt Token** 与 **本地启发式估算**（系统
-    提示词、工具 Schema、消息、摘要、计划），有效占用取二者较大值。
-  - 顶栏实时进度条、侧边栏 CONTEXT 区块，以及 `/context` 详细监控浮层（分项拆解、
-    阈值、最大消息列表）。
+- **会话标签页**
+  - 顶部标签栏显示所有打开的会话：序号、清理后的标题与可点击的 `×` 关闭按钮，右侧
+    有 `+ New`，标签过多时显示 `‹`/`›` 滚动箭头。
+  - `/new` 与 `/fork` 在新标签页打开结果；`/tab [n|next|prev]`、`/close`、
+    `Ctrl+T`、`Ctrl+N`、`Ctrl+P` 管理标签；`/resume` 会切换到已打开的标签或新开
+    标签。
+  - 每个标签独立保存对话记录、滚动位置与输入草稿。Agent 回合运行期间禁止新建、
+    切换或关闭标签，避免 Worker 事件落入错误会话。
+- **鼠标支持**（默认开启，`mouse = false` 可关闭）
+  - 滚轮滚动对话记录、浮层、选择器、命令面板与审批详情。
+  - 点击思考标题或工具行折叠/展开详情；点击顶栏模式徽标或输入框标题切换 BUILD/PLAN；
+    点击侧边栏区块标题打开上下文/改动/状态浮层；点击标签、`×`、`+ New`、滚动箭头、
+    选择器行、斜杠命令与审批按钮。
+  - macOS Terminal 中开启鼠标追踪时，按住 **Option** 拖动即可选择文本。
+- **精确的 1M 上下文监控与无缝自动压缩**
+  - 以真实模型上下文窗口为分母（DeepSeek 与 OpenCode 预设为 1,000,000 Token，
+    自定义 id 同样回退为 1M），默认 `context_tokens = 0` 表示自动。v0.1 旧配置中的
+    `context_tokens = 96000` 会自动迁移为 `0`。
+  - 自动模式在约 **950k** Token 触发自动压缩（预留 50k 余量）；显式设置
+    `context_tokens` 时按该预算的 95% 触发，但界面分母仍显示真实 1M 窗口。
+  - 有效占用 = 最近一次回复的 Provider 上报 prompt 基线 + 之后新增消息的估算
+    Token（首次回复前使用本地启发式估算），工具步骤与新消息之后依然准确。
+  - 顶栏进度条、侧边栏 CONTEXT 与 `/context` 浮层显示有效占用、测量基线、分项
+    拆解、触发阈值与最大的 5 条消息。压缩会摘要较早轮次并在**同一回合继续当前请求**；
+    若摘要失败或仍超限，则自动裁剪旧工具输出与旧轮次后继续。
 - **更完整的 Agent 与会话命令**
-  - `/new [title]`、`/fork [title]`、`/rename <title>`、`/sessions`、
-    `/resume <id|latest>`、`/export [path]`、`/init`、`/compact`、`/context`、
-    `/retry`、`/status`、`/diff` 等。
-  - CLI 新增 `aster sessions fork <id|latest> [--title TITLE]`。
+  - `/new [title]`、`/fork [title]`、`/tab [n|next|prev]`、`/close`、
+    `/rename <title>`、`/sessions`、`/resume <id|latest>`、`/export [path]`、
+    `/init`、`/compact`、`/context`、`/retry`、`/status`、`/diff` 等。
+  - CLI 提供 `aster sessions fork <id|latest> [--title TITLE]`。
 - **优雅的终端界面**
-  - 流式 Markdown、可开关的思考过程、工具调用卡片、按模式着色的输入框标题与边框、
-    会话侧边栏、模型选择器、主题实时预览、会话恢复选择器、掩码 API Key 引导。
+  - 顶部会话标签栏、流式 Markdown、可折叠的思考与工具详情、工具调用卡片、按模式
+    着色的输入框标题与边框、可点击的审批按钮、会话侧边栏、模型选择器、主题实时预览、
+    会话恢复选择器、掩码 API Key 引导。
 - **八种工具**：`read_file`、`write_file`、`edit_file`、`list_dir`、
   `find_files`、`search_text`、`run_command`、`update_plan`。
 - **可靠性**：兼容分片 SSE、缺少 `[DONE]` 的网关与 JSON 回退；仅在产生输出前对
@@ -127,9 +150,11 @@ Aster 参考 [summertools](https://github.com/orgs/summertools/repositories) 的
 | Linux（`x86_64` / `aarch64`） | 从源码构建 | 有模式门控与工作区隔离；暂未提供系统级沙箱 |
 | Windows | 暂不支持 | 部分 `cfg` 兼容但未测试 |
 
-终端要求：UTF-8 环境、至少 58×16 字符；侧边栏在 104 列以上且高度足够时显示，窄终端
-自动隐藏。支持 truecolor（`COLORTERM=truecolor`）与 256 色自动回退；设置
-`NO_COLOR` 时切换为无彩色修饰符主题。
+终端要求：UTF-8 环境、至少 58×16 字符；侧边栏在 104 列以上且主区域至少 19 行
+（含标签栏与输入框约需 25 行终端高度）时显示，窄屏或矮屏自动隐藏。支持 truecolor
+（`COLORTERM=truecolor`）与 256 色自动回退；设置 `NO_COLOR` 时切换为无彩色修饰符
+主题。鼠标追踪默认开启，可用 `aster config set mouse false` 关闭；开启时在 macOS
+Terminal 中按住 **Option** 拖动可选择文本。
 
 ## 安装
 
@@ -138,8 +163,8 @@ Aster 参考 [summertools](https://github.com/orgs/summertools/repositories) 的
 仓库的 [`dist/`](dist) 目录已包含可直接使用的归档与校验文件：
 
 ```text
-dist/aster-v0.2.0-macos-x86_64.tar.gz     macOS 10.15+ · Intel
-dist/aster-v0.2.0-macos-aarch64.tar.gz    macOS 11+   · Apple Silicon
+dist/aster-v0.3.0-macos-x86_64.tar.gz     macOS 10.15+ · Intel
+dist/aster-v0.3.0-macos-aarch64.tar.gz    macOS 11+   · Apple Silicon
 dist/SHA256SUMS
 ```
 
@@ -170,7 +195,7 @@ export PATH="$HOME/.local/bin:$PATH"
 ```sh
 cd dist
 shasum -a 256 -c SHA256SUMS
-tar -xzf aster-v0.2.0-macos-x86_64.tar.gz
+tar -xzf aster-v0.3.0-macos-x86_64.tar.gz
 mkdir -p ~/.local/bin && mv aster ~/.local/bin/aster
 aster --version
 ```
@@ -268,7 +293,9 @@ aster chat --resume latest
 
 默认 **BUILD** 模式下，Aster 会自动编辑文件并执行沙箱内命令，不再逐次弹窗询问；
 按 `Tab` 可切换到 **PLAN**（只读规划），再按 `Tab` 回到 BUILD。输入 `/` 查看命令
-面板，`/theme` 切换主题，`/context` 查看上下文占用。
+面板，`/theme` 切换主题，`/context` 查看精确的 1M 上下文占用。`Ctrl+T`、`/new` 或
+点击 `+ New` 可打开新的会话标签页，点击标签或按 `Ctrl+N`/`Ctrl+P` 切换；滚轮滚动
+对话，点击思考标题或工具行可折叠详情。
 
 ## Provider 与 API 调用说明
 
@@ -333,15 +360,20 @@ aster chat --resume latest
 
 运行 `aster` 或 `aster chat`。界面分为：
 
+- **标签栏**：最上方以 `序号 标题 ×` 列出打开的会话，右侧是 `+ New`，标签过多时
+  显示 `‹`/`›`。当前标签高亮并使用实时会话标题；其它标签保留各自的会话、对话记录、
+  滚动位置与输入草稿。
 - **顶栏**：Provider · 模型、模式徽标（`BUILD` / `PLAN` / `ASK`）、工作区、费用或
-  Token、以及实时上下文监控条（进度条 + 百分比 + 已用/预算）。
-- **对话区**：用户消息、流式 Markdown、思考过程、工具卡片、提示与错误。
-- **侧边栏**（104 列以上且高度足够）：`PLAN`、`CHANGES`、`CONTEXT`（进度条、
-  已用/预算、Provider 上报的 `last reply`）、`USAGE`。`Ctrl+B` 开关。
-- **命令面板**：输入 `/` 时浮在输入框上方，实时筛选并显示说明。
+  Token、以及实时上下文监控条（进度条 + 百分比 + 已用/1M 窗口）。
+- **对话区**：用户消息、流式 Markdown、可折叠的思考过程、带可点击详情行的工具卡片、
+  提示与错误。
+- **侧边栏**（104 列以上且主区域 19 行以上，约 25 行终端高度）：`PLAN`、`CHANGES`、
+  `CONTEXT`（进度条、已用/1M 窗口、Provider 上报的 `last reply actual`）、`USAGE`。
+  `Ctrl+B` 开关；点击区块标题打开对应浮层。
+- **命令面板**：输入 `/` 时浮在输入框上方，实时筛选并显示说明；点击某行立即执行。
 - **输入框**：按模式着色的圆角边框和标题（`BUILD · auto tools · sandboxed`、
   `PLAN · read-only planning`、`ASK · ask before changes`），支持多行、按字素移动
-  光标、括号粘贴、历史记录。
+  光标、括号粘贴、历史记录；点击标题切换模式。
 - **底栏**：上下文相关提示、旋转指示器与耗时、短暂 Toast、滚动位置提示。
 
 ### 快捷键
@@ -359,14 +391,33 @@ aster chat --resume latest
 | `PgUp` / `PgDn` | 按页滚动对话 |
 | `Ctrl+Home` / `Ctrl+End` | 跳到顶部 / 回到最新输出 |
 | `Ctrl+B` | 开关侧边栏 |
+| `Ctrl+T` | 打开新会话标签页（运行回合期间禁止） |
+| `Ctrl+N` / `Ctrl+P` | 切换到下一个 / 上一个标签页 |
 | `Ctrl+A` / `Ctrl+E` | 行首 / 行尾 |
 | `Ctrl+U` / `Ctrl+K` / `Ctrl+W` | 删除到行首 / 行尾 / 前一个词 |
 | `Alt+B` / `Alt+F` 或 `Ctrl+←` / `Ctrl+→` | 按词移动 |
 
-浮层中：`↑`/`↓` 移动或预览，`PgUp`/`PgDn` 翻页，`Enter` 确认，`Esc` 取消/关闭。
-模型选择器可直接输入过滤；主题选择器中移动会实时预览整套界面，`Esc` 恢复原主题。
-可选 ASK 模式的审批弹窗中：`y` 本次允许，`a` 本回合内允许该工具，`n`/`Esc` 拒绝，
-`↑`/`↓`/`PgUp`/`PgDn` 滚动详情，`Ctrl+C` 取消整个回合。
+浮层中：`↑`/`↓` 移动或预览，`PgUp`/`PgDn` 翻页，`Enter` 确认，`Esc` 取消/关闭；
+点击会话或模型行会直接选择并应用，点击浮层外部关闭。模型选择器可直接输入过滤；
+主题选择器中移动会实时预览整套界面，点击某行预览、再次点击已选中的行应用，`Esc`
+恢复原主题。可选 ASK 模式的审批弹窗中：`y` 本次允许，`a` 本回合内允许该工具，
+`n`/`Esc` 拒绝，`↑`/`↓`/`PgUp`/`PgDn` 滚动详情，`Ctrl+C` 取消整个回合；三个操作
+按钮同样可点击。
+
+### 鼠标
+
+鼠标追踪默认开启（`config.toml` 中 `mouse = true`）。滚轮与左键点击会与每帧按实际
+渲染结果重建的命中区域匹配：
+
+- **滚轮**：滚动对话记录（每格 3 行）、信息/帮助浮层与审批详情，在选择器、命令面板
+  与主题选择器中移动选项并触发主题实时预览。
+- **点击**：点击标签标题切换会话、`×` 关闭标签、`+ New` 新建标签、`‹`/`›` 滚动
+  标签栏。关闭标签不会删除磁盘上的会话；关闭最后一个标签会新建空会话。
+- **点击**：思考标题或工具行折叠/展开详情；顶栏模式徽标或输入框标题切换 BUILD/PLAN；
+  侧边栏区块标题打开上下文/改动/状态浮层；浮层行用于选择、预览或执行。
+- macOS Terminal 中开启鼠标追踪时，按住 **Option** 拖动可选择并复制文本。设置
+  `mouse = false`（或 `aster config set mouse false`）可完全关闭鼠标追踪，恢复原生
+  文本选择。
 
 ### 斜杠命令面板
 
@@ -385,10 +436,12 @@ aster chat --resume latest
 | `/theme [name]` | 打开带实时预览的主题选择器，或按名称/id 切换 |
 | `/mode [build\|plan\|ask]` | 查看或设置模式（`Tab` 在 BUILD/PLAN 间切换） |
 | `/plan` · `/build` | 直接切换到 PLAN 或 BUILD |
-| `/context` | 打开上下文监控（占用、分项拆解、最大消息） |
+| `/context` | 打开精确的 1M 上下文监控（有效占用、基线、分项拆解、950k 阈值、最大消息） |
 | `/compact` | 手动摘要压缩更早的对话 |
-| `/new [title]` | 开始新会话 |
-| `/fork [title]` | 将当前对话分叉为新会话（新 id，保留原会话） |
+| `/new [title]` | 在新标签页开始新会话 |
+| `/fork [title]` | 将当前对话分叉为新会话（新 id）并在新标签页打开 |
+| `/tab [n\|next\|prev]` | 查看标签状态，或按编号/相对方向切换标签 |
+| `/close` | 关闭当前标签（已保存会话保留在磁盘） |
 | `/rename <title>` | 重命名并保存当前会话 |
 | `/sessions` | 打开会话恢复选择器 |
 | `/resume <id\|latest>` | 直接恢复会话 |
@@ -444,27 +497,37 @@ xterm 256 色：
 
 ## 上下文监控
 
-- DeepSeek `deepseek-flash` 与 `deepseek-v4-pro` 预设均为 **1M Token 上下文**；
-  OpenCode 内置预设同样为 1M，默认 `context_tokens = 1_000_000`（可配置范围
-  8,000–4,000,000）。
-- Aster 同时记录两种度量：
-  - **Provider 上报的 prompt Token**：最近一次模型响应返回的真实输入 Token 数，
-    最准确。
+- **真实窗口与自动预算**：DeepSeek 与 OpenCode 内置预设的上下文窗口为
+  **1,000,000 Token**（自定义 id 同样回退为 1M）。默认 `context_tokens = 0` 表示
+  *自动*：预算等于真实模型窗口，自动压缩在 **950k Token** 触发（预留 50k 余量给
+  当前请求与回复）。显式设置 `context_tokens`（8,000–4,000,000）时预算为该值并在
+  其 95% 触发；界面分母仍显示真实 1M 窗口。
+- **旧配置迁移**：v0.1 配置中旧的默认值 `context_tokens = 96000`（且没有
+  `config_version = 2`）会自动迁移为 `0`（自动 1M）并给出警告；其它显式预算保留。
+- **精确测量**：Aster 记录：
+  - **测量基线**：最近一次模型响应 Provider 上报的 prompt Token，加上随后的
+    assistant 回复以及在它之后追加的每条消息的估算 Token；工具结果或新用户消息之后
+    依然准确。
   - **本地下一次请求估算**：系统提示词（含 `AGENTS.md`）、工具 Schema、消息、
-    压缩摘要、计划。
-  - 有效占用取二者较大值；压缩或裁剪后会重置 Provider 基线，直到下一次回复。
-- 监控入口：
-  - **顶栏**：彩色迷你进度条、百分比与 `已用/预算`（如 `ctx ░░░░░░   0% 2.2k/1M`）。
-  - **侧边栏 CONTEXT**：8 格进度条、百分比、已用/预算 Token，以及有回复后的
+    压缩摘要与计划；在首次 Provider 回复前使用，并在 `/context` 中展示分项拆解。
+  - 压缩、裁剪或 fork 后会重置测量基线，直到下一次回复。
+- **监控入口**：
+  - **顶栏**：彩色迷你进度条、相对 1M 窗口的精确百分比（如 `0.22%`、`41%`）与
+    `已用/1M`（如 `2.2k/1M`）。
+  - **侧边栏 CONTEXT**：8 格进度条、相同百分比、`已用/1M tokens`，以及有回复后的
     `last reply N actual`。
-  - **`/context`**：详细监控浮层，包含有效占用、Provider/本地来源、系统提示词/
-    项目说明/工具/对话/摘要/计划分项拆解、自动压缩阈值，以及占用最大的 5 条消息
-    （角色、序号、估算 Token、内容预览）。
-- **自动上下文压缩**：每次请求前有效占用超过预算的 75%（默认 1M 即 750k）时触发：
-  - 在用户消息边界切分较早的轮次，用非思考、无工具的静默请求生成摘要（最多 12,000
-    字符），替换为一条 system 摘要消息；近期轮次保持原文。
-  - 摘要失败时回退：先裁剪旧工具输出，再整组丢弃最老的完整用户轮次，保持
-    tool_call / tool_result 配对有效。
+  - **`/context`**：有效占用（分母 1M）、Provider 上报的最近回复、测量基线及新增
+    消息 Token、有效来源、本地下一次请求估算、系统提示词/项目说明/工具/对话/摘要/
+    计划分项拆解、自动压缩触发阈值与当前预算占用，以及占用最大的 5 条消息（角色、
+    序号、估算 Token、内容预览）。
+- **自动上下文压缩**：每次请求前有效占用超过阈值（自动模式 950k，显式预算 95%）时
+  触发：
+  - 在用户消息边界切分较早的轮次，用非思考、无工具的静默请求生成摘要（对话转录最多
+    500,000 字符，摘要最多 12,000 字符），替换为一条 system 摘要消息；近期轮次保持
+    原文。当前请求随后在**同一回合**基于压缩后的历史继续执行。
+  - 若摘要后仍超限，或摘要请求失败/返回空内容，Aster 会裁剪旧工具输出、整组丢弃
+    最老的完整用户轮次（保持 tool_call / tool_result 配对有效）并移除旧推理内容，
+    重置测量基线，使当前回合能够安全继续。
   - `/compact` 在有多个用户轮次时强制摘要。
 
 ## 一次性执行与脚本化
@@ -485,7 +548,7 @@ aster run --resume latest "现在更新 README"
 
 ```json
 {
-  "version": "0.2.0",
+  "version": "0.3.0",
   "session_id": "ses_…",
   "provider": "deepseek",
   "opencode_plan": "go",
@@ -575,9 +638,16 @@ BUILD 模式下修改类工具自动执行；PLAN 模式下不向模型提供，
 - 保存内容：消息（含 DeepSeek 推理内容以便回传）、计划、改动账本、压缩摘要、用量与
   费用、Provider 上报的 `last_prompt_tokens`、以及 fork 的 `parent_id`。**绝不保存
   API Key**；空会话不会出现在列表中。
+- **会话标签**：`/new`、`Ctrl+T`、`+ New` 或从空白页启动会打开标签；
+  `/tab [n|next|prev]` 与 `Ctrl+N`/`Ctrl+P` 切换标签。每个标签独立保存对话记录、
+  滚动位置与输入草稿。标题显示前会清理控制字符；Agent 回合运行期间禁止创建、切换
+  或关闭标签，确保 Worker 事件归属当前可见会话。关闭标签不会删除磁盘上的 JSON；
+  关闭最后一个标签会新建空会话。
 - **Fork**（`/fork [title]` 或 `aster sessions fork <id|latest> [--title …]`）：
   创建全新 id 的会话，复制对话、计划、压缩摘要与改动账本，重置用量与上下文计数并
-  记录父会话 id；TUI 立即切换到 fork，原会话保持不变。
+  记录父会话 id；TUI 中 fork 会立即在**新标签页**打开，原会话保留在原标签中不受影响。
+- **Resume**（`/resume <id|latest>` 或 `/sessions`）：若会话已在标签中打开则切换
+  过去，当前为空白的初始标签则原地替换，否则在新标签页打开。
 - **Rename**（`/rename <title>`）：更新标题并保存。
 - **Export**（`/export [path]`）：将 Markdown 记录导出到工作区内（默认
   `aster-session-<id8>.md`，路径隔离与文件工具一致）；工具输出使用安全代码围栏，
@@ -614,17 +684,21 @@ show_reasoning = true
 max_steps = 32                   # 每回合最大步数 1..=100
 max_retries = 3                  # 产出前 429/5xx 重试次数 0..=8
 command_timeout_secs = 120       # 默认命令超时 1..=3600
-context_tokens = 1000000         # 上下文预算 8000..=4000000（默认 1M）
+config_version = 2               # 内部配置版本（用于迁移）
+context_tokens = 0               # 0 = 自动 1M 窗口（950k 触发）；或 8000..=4000000 显式预算（95% 触发）
 max_tool_output = 24000          # 返回模型的工具输出字符上限 1000..=200000
 max_tokens = 0                   # 0 = 服务端默认；否则 256..=393216
 sandbox = "auto"                 # auto | off（macOS Seatbelt）
+mouse = true                     # 鼠标滚轮 + 点击；false 恢复原生文本选择
 truecolor = "auto"               # auto | on | off（256 色回退）
 ```
 
 配置损坏或缺失时会安全回退到默认值并给出警告；越界数字会自动钳制。旧配置中的
-`mode = "auto"` 会加载为 BUILD，`mode = "readonly"` 会加载为 PLAN。未知主题会给出
-警告并回退到 `one-atom-dark`。推荐用 `aster config set <key> <value>` 单项修改，或
-编辑文件后运行 `aster doctor` 检查。
+`mode = "auto"` 会加载为 BUILD，`mode = "readonly"` 会加载为 PLAN。旧版 v0.1 的
+`context_tokens = 96000`（没有 `config_version = 2`）会自动迁移为 `0`（自动 1M，
+950k 触发自动压缩）；随时可用 `aster config set context_tokens 0` 恢复自动模式。
+未知主题会给出警告并回退到 `one-atom-dark`。推荐用 `aster config set <key> <value>`
+单项修改，或编辑文件后运行 `aster doctor` 检查。
 
 ### 凭据
 
@@ -668,9 +742,11 @@ truecolor = "auto"               # auto | on | off（256 色回退）
   进入会话文件、配置文件或子进程环境。
 - **网络安全**：强制 HTTPS（回环地址例外）、禁止重定向、拒绝 URL 内嵌凭据、响应
   大小有界。
-- **终端安全**：模型输出、文件内容、工具摘要、错误信息在渲染前都会移除 ESC/CSI/OSC
-  序列、C0/C1 控制字符与 Unicode 双向覆盖字符；不启用鼠标追踪，保留原生文本选择；
-  退出、错误、信号与主线程 panic 时恢复终端，Worker 线程 panic 被捕获为回合错误。
+- **终端安全**：模型输出、文件内容、工具摘要、错误信息（包括标签标题）在渲染前都会
+  移除 ESC/CSI/OSC 序列、C0/C1 控制字符与 Unicode 双向覆盖字符。鼠标事件只会命中
+  服务端渲染的界面区域，模型输出无法伪造点击；设置 `mouse = false` 可关闭鼠标追踪。
+  退出、错误、信号与主线程 panic（含关闭鼠标追踪）时都会恢复终端，Worker 线程 panic
+  被捕获为回合错误。
 - **进程管理**：命令使用独立进程组；超时、取消、`SIGINT`/`SIGTERM`/`SIGHUP` 与 TUI
   退出都会杀掉整个进程组，不会留下孤儿命令。
 - **会话安全**：校验会话 id 与父会话 id、32 MiB 读取上限、加载结构校验、`0600`
@@ -690,20 +766,22 @@ sh scripts/build-release.sh
 - 单元测试：终端清理、SSE 分帧、Markdown 换行、输入编辑、工作区隔离、符号链接逃逸、
   `.git` 拒绝、工具参数/执行、Shell 策略、环境变量清理、进程组超时、真实 macOS
   Seatbelt 配置、DeepSeek 推理回传、工具调用拼装、主题配色与 RGB→256 转换、斜杠命令
-  过滤/补齐、主题实时预览/应用/取消、Tab 切换 BUILD/PLAN、fork/rename/export 与
-  上下文辅助函数。
+  过滤/补齐、主题实时预览/应用/取消、Tab 切换 BUILD/PLAN、会话标签与运行中保护、
+  fork/rename/export、鼠标点击/滚轮命中测试、1M 上下文辅助函数、旧配置迁移与精确
+  上下文标签。
 - 集成测试（本地模拟 HTTP/1.1 服务端）：DeepSeek 流式工具调用与 `reasoning_content`
   回传、OpenCode 请求头与计费字段、`Retry-After` 重试、错误脱敏、流中断、截断的
   工具调用不执行、BUILD 无需审批执行、PLAN 拦截臆造修改、ASK 拒绝/本回合允许、
-  只读工具列表、自动上下文压缩、Provider prompt Token 记录、流式取消、CLI 文本/JSON
-  输出、CLI fork/恢复、`SIGINT` 子进程清理、`doctor` 与 `models --refresh`。
+  只读工具列表、950k 触发（1M 自动窗口）的自动上下文压缩与摘要失败回退裁剪（均在同一
+  回合继续）、Provider prompt Token 基线、流式取消、CLI 文本/JSON 输出、CLI fork/恢复、
+  `SIGINT` 子进程清理、`doctor` 与 `models --refresh`。
 - 渲染测试：20×8 到 140×40 的多种终端尺寸，覆盖欢迎页、对话、侧边栏、运行/滚动
-  底栏、审批弹窗、斜杠命令面板、模型/会话/主题选择器、掩码 Key 输入、上下文监控与
-  信息浮层，以及 truecolor、256 色与无彩色三种主题。
-- 另通过真实 PTY + 模拟服务端进行了端到端冒烟验证：欢迎页、`/` 引导与过滤、BUILD
-  自动执行、主题实时预览、`Ctrl+J` 多行输入、`Tab` 切换 BUILD/PLAN 并持久化、
-  `/context`、`/fork`、`/rename`、`/export`、`/sessions`、`/new`、`Esc` 取消与恢复、
-  `/quit`。
+  底栏、标签栏与溢出导航、审批弹窗、斜杠命令面板、模型/会话/主题选择器、掩码 Key
+  输入、上下文监控与信息浮层，以及 truecolor、256 色与无彩色三种主题。
+- 另通过真实 PTY + 模拟服务端进行了端到端冒烟验证：欢迎页与标签栏、`/` 引导与过滤、
+  BUILD 自动执行、主题实时预览、`Ctrl+J` 多行输入、`Tab` 切换 BUILD/PLAN 并持久化、
+  精确 `/context`、`/fork`、`/rename`、`/export`、`/sessions`、`/new`、`/tab`、
+  `/close` 与实时标签切换、SGR 鼠标滚轮/点击、`Esc` 取消与恢复、`/quit`。
 
 ## 项目结构
 
@@ -728,13 +806,13 @@ src/
   markdown.rs    Markdown/纯文本渲染与显示宽度换行
   theme.rs       11 套 RGB 主题、自动 256 色转换、NO_COLOR
   input.rs       按字素移动的多行输入编辑器
-  app.rs         TUI 状态机、斜杠面板、浮层、上下文监控与按键处理
-  ui.rs          ratatui 渲染
+  app.rs         TUI 状态机、会话标签、斜杠面板、浮层、上下文监控与按键/鼠标处理
+  ui.rs          ratatui 渲染、标签栏与鼠标命中区域
   tui.rs         终端生命周期、信号与事件循环
   sanitize.rs    终端/双向字符清理与截断
 tests/
   integration.rs 模拟 HTTP 服务端 + Agent/CLI 端到端测试
-dist/            预编译 macOS v0.2.0 归档与 SHA256SUMS
+dist/            预编译 macOS v0.3.0 归档与 SHA256SUMS
 scripts/         发布构建脚本
 ```
 
@@ -756,7 +834,8 @@ scripts/         发布构建脚本
   循环在旧 Mac 上做到完整、可靠、安全。
 - **OpenCode 免费模型** 仅限官方 OpenCode 客户端，Aster 无法调用。
 - **模型目录会变化**：内置预设是快照，新模型请用 `aster models --refresh` 与
-  `/model <id>`；自定义模型 id 使用配置的 `context_tokens` 预算（默认 1M）。
+  `/model <id>`；自定义模型 id 使用 1M 回退上下文窗口；若网关模型窗口更小，请显式
+  设置 `context_tokens`。
 - **等待慢模型时的取消**：需要等下一个流式分片到达（或请求结束）才生效；命令类工具
   在一个轮询周期内取消并杀掉进程组。
 

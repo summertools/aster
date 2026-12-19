@@ -10,7 +10,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossterm::cursor::Show;
-use crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyEventKind};
+use crossterm::event::{
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event, KeyEventKind,
+};
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
@@ -57,7 +60,7 @@ pub fn run_tui(mut app: App) -> Result<()> {
         previous_hook(info);
     }));
 
-    let guard = TerminalGuard::enter()?;
+    let guard = TerminalGuard::enter(app.config.mouse)?;
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)
         .map_err(|error| AsterError::msg(format!("cannot initialise terminal: {error}")))?;
@@ -94,7 +97,14 @@ pub fn run_tui(mut app: App) -> Result<()> {
                         app.handle_paste(&text);
                         dirty = true;
                     }
-                    Ok(Event::Resize(_, _)) => dirty = true,
+                    Ok(Event::Mouse(mouse)) if app.config.mouse => {
+                        app.handle_mouse(mouse);
+                        dirty = true;
+                    }
+                    Ok(Event::Resize(_, _)) => {
+                        app.hit_regions = crate::app::HitRegions::default();
+                        dirty = true;
+                    }
                     Ok(_) => {}
                     Err(error) => {
                         result = Err(AsterError::msg(format!("terminal input error: {error}")));
@@ -166,7 +176,7 @@ struct TerminalGuard {
 }
 
 impl TerminalGuard {
-    fn enter() -> Result<Self> {
+    fn enter(mouse: bool) -> Result<Self> {
         enable_raw_mode()
             .map_err(|error| AsterError::msg(format!("cannot enable raw mode: {error}")))?;
         let mut stdout = io::stdout();
@@ -175,6 +185,11 @@ impl TerminalGuard {
             return Err(AsterError::msg(format!(
                 "cannot enter alternate screen: {error}"
             )));
+        }
+        if mouse {
+            // Mouse reporting is best-effort: terminals without support simply
+            // ignore it, and the keyboard UI keeps working.
+            let _ = execute!(stdout, EnableMouseCapture);
         }
         Ok(Self { active: true })
     }
@@ -192,7 +207,13 @@ impl Drop for TerminalGuard {
 fn restore_terminal_best_effort() {
     let _ = disable_raw_mode();
     let mut stdout = io::stdout();
-    let _ = execute!(stdout, DisableBracketedPaste, Show, LeaveAlternateScreen);
+    let _ = execute!(
+        stdout,
+        DisableMouseCapture,
+        DisableBracketedPaste,
+        Show,
+        LeaveAlternateScreen
+    );
     let _ = queue!(stdout, crossterm::cursor::Show);
     let _ = stdout.flush();
 }
