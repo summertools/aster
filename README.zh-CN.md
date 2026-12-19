@@ -8,15 +8,17 @@
 运行时的老 Mac（尤其是 **macOS 10.15 Catalina Intel**）。它不需要 Node.js、Bun
 或 Python，直接支持两种官方调用方式：
 
-- **DeepSeek 官方 API** — `https://api.deepseek.com`
+- **DeepSeek 官方 API** — `https://api.deepseek.com`，默认 **1M 上下文**
 - **OpenCode Console 网关** — OpenCode **Go** 订阅与 **按量付费（pay-as-you-go）**
 
-它提供完整的 `ratatui` 终端界面、流式输出、文件读写与精确编辑、代码搜索、带审批和
-macOS Seatbelt 沙箱的 Shell 命令、可见任务计划、上下文自动压缩以及可恢复的私有会话。
-模型、文件与命令输出中的终端转义序列和双向控制字符都会被清理，不会破坏你的终端。
+它提供完整的 `ratatui` 终端界面：流式 Markdown、文件读写与精确编辑、代码搜索、
+带 macOS Seatbelt 沙箱的 Shell 命令、可见任务计划、上下文监控与自动压缩、可恢复与
+可分叉（fork）的私有会话。默认 **BUILD** 模式无需权限询问即可自主执行，**PLAN**
+模式只读规划，**Tab** 一键切换。所有模型、文件与命令输出中的终端转义序列和双向控制
+字符都会被清理，不会破坏你的终端。
 
 ```text
- ◆ aster │ DeepSeek · deepseek-flash   ASK   ~/projects/demo              $0.0011 · ctx 2%
+ ◆ aster │ DeepSeek · deepseek-flash   BUILD   ~/projects/demo   $0.0011  ·  ctx ░░░░░░   0% 2.2k/1M
 ╭───────────────────────────────────────────────────────────────────────────╮╭ session ────────────────────╮
 │  You                                                                      ││  PLAN                       │
 │ ▌ create tui-note.txt                                                     ││   No plan yet.              │
@@ -27,17 +29,20 @@ macOS Seatbelt 沙箱的 Shell 命令、可见任务计划、上下文自动压�
 │    ✓ write_file tui-note.txt                                              ││     +1 -0  created          │
 │                                                                           ││                             │
 │  ◆ aster                                                                  ││  ────────────────────────── │
-│ Created tui-note.txt from the TUI.                                        ││  USAGE                      │
+│ Created tui-note.txt from the TUI.                                        ││  CONTEXT                    │
+│                                                                           ││   ░░░░░░░░   0%             │
+│                                                                           ││   2.2k/1M tokens            │
+│                                                                           ││   last reply 80 actual      │
+│                                                                           ││  USAGE                      │
 │                                                                           ││   requests 2                │
 │                                                                           ││   input    130              │
 │                                                                           ││   output   30               │
 │                                                                           ││   cost     $0.0011 · bal    │
-│                                                                           ││   context  ~2k / 96k (2%)   │
 ╰───────────────────────────────────────────────────────────────────────────╯╰─────────────────────────────╯
-╭──────────────────────────────────────────────────────────────────────────────────────────────────────────╮
-│ Ask Aster to build, fix, or explain…   (/help for commands)                                              │
+╭ BUILD · auto tools · sandboxed ──────────────────────────────────────────────────────────────────────────╮
+│ Ask Aster to build, fix, or explain…   type / for commands                                               │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────╯
- Enter send · Ctrl+J newline · PgUp/PgDn scroll · /model · /help · Ctrl+B sidebar
+ Enter send · Tab Build/Plan · / commands · Ctrl+J newline · PgUp/PgDn scroll · /help
 ```
 
 ## 为什么做 Aster
@@ -50,9 +55,10 @@ Aster 参考 [summertools](https://github.com/orgs/summertools/repositories) 的
 终端工具风格，走另一条路线：
 
 - **单个 Rust 原生二进制**：最低 macOS 10.15 部署目标，内置 rustls（不依赖
-  OpenSSL / Node / Bun / Python），并为 Terminal.app 提供 256 色回退主题。
+  OpenSSL / Node / Bun / Python），所有主题自动转换到 Terminal.app 可用的 256 色。
 - **完整 Agent，而非聊天壳**：流式工具调用循环、文件工具、代码搜索、任务计划、
-  分级审批、上下文压缩、持久化会话、可脚本化的一次性执行模式。
+  BUILD/PLAN 模式、上下文监控与压缩、持久化/可 fork 会话、内置主题、可脚本化的
+  一次性执行模式。
 - **默认防御式设计**：工作区路径隔离、符号链接逃逸拦截、`.git` 保护、macOS
   Seatbelt 命令沙箱、环境变量密钥清理、强制 HTTPS、禁止重定向、API Key 脱敏与
   终端转义序列清理。
@@ -60,7 +66,8 @@ Aster 参考 [summertools](https://github.com/orgs/summertools/repositories) 的
 ## 功能特性
 
 - **DeepSeek 官方 API**
-  - 内置 `deepseek-flash` 与 `deepseek-v4-pro` 预设。
+  - 内置 `deepseek-flash` 与 `deepseek-v4-pro`，预设与默认上下文预算均为 **1M
+    Token**。
   - 支持 `thinking` 开关与 `reasoning_effort`（`low` / `high` / `max`，`medium`
     与 `xhigh` 自动映射为 `high`）。
   - **完整回传 `reasoning_content`**：带工具调用时，所有历史 assistant 消息都会
@@ -73,25 +80,43 @@ Aster 参考 [summertools](https://github.com/orgs/summertools/repositories) 的
     `User-Agent: aster/<version>`。
   - 解析并显示 `cost`、`opencode.billing_source`、`opencode.allowance` 等用量
     与计费信息。
+- **BUILD / PLAN 模式与 Tab 切换**
+  - **BUILD（默认）**：所有工具自动执行，**不需要权限询问**，`aster` 可以端到端
+    完成编辑、测试、修复与验证；Shell 命令仍受安全策略、环境变量清理、进程组超时
+    以及 macOS Seatbelt 沙箱约束。
+  - **PLAN**：只读规划模式，不向模型提供修改类工具；即使模型臆造修改类调用也会在
+    执行前被拦截。
+  - 可选 **ASK** 模式（`--ask` 或 `mode = "ask"`）：恢复逐次审批弹窗与彩色 diff。
+- **斜杠命令引导与补齐**
+  - 输入 `/` 会在输入框上方弹出可筛选的命令面板，显示参数提示与说明。继续输入即可
+    过滤，`↑`/`↓` 选择，`Tab` 补齐命令名，`Enter` 执行（必填参数命令自动填入
+    `/cmd ` 等待输入），`Esc` 关闭面板。
+- **11 套内置主题**
+  - 默认 **One Atom Dark**，另有 One Light、GitHub Dark、GitHub Light、
+    Catppuccin Mocha、Tokyo Night、Dracula、Nord、Gruvbox Dark、Rosé Pine、
+    Monokai。`/theme` 打开带**实时预览**的主题选择器；每套主题自动转换为 256 色
+    回退并尊重 `NO_COLOR`。
+- **面向 1M 模型的上下文监控**
+  - 默认 `context_tokens = 1_000_000`，自动压缩阈值为 75%（750k）。
+  - 同时记录 **Provider 上报的真实 prompt Token** 与 **本地启发式估算**（系统
+    提示词、工具 Schema、消息、摘要、计划），有效占用取二者较大值。
+  - 顶栏实时进度条、侧边栏 CONTEXT 区块，以及 `/context` 详细监控浮层（分项拆解、
+    阈值、最大消息列表）。
+- **更完整的 Agent 与会话命令**
+  - `/new [title]`、`/fork [title]`、`/rename <title>`、`/sessions`、
+    `/resume <id|latest>`、`/export [path]`、`/init`、`/compact`、`/context`、
+    `/retry`、`/status`、`/diff` 等。
+  - CLI 新增 `aster sessions fork <id|latest> [--title TITLE]`。
 - **优雅的终端界面**
-  - 流式 Markdown 渲染：标题、列表、代码块、链接、行内代码与强调。
-  - 可开关的思考过程（`/reasoning`）、工具调用卡片（状态、耗时、失败摘要）。
-  - 侧边栏实时显示任务计划、已修改文件和用量/上下文（`Ctrl+B` 开关）。
-  - 审批弹窗展示彩色 unified diff、命令内容、风险提示；`y` 本次允许、`a` 本回合
-    内允许该工具、`n`/`Esc` 拒绝。
-  - 模型选择器支持实时过滤（DeepSeek API / OpenCode Go / OpenCode 按量付费）、
-    会话恢复选择器、帮助/状态浮层、掩码输入 API Key 引导。
+  - 流式 Markdown、可开关的思考过程、工具调用卡片、按模式着色的输入框标题与边框、
+    会话侧边栏、模型选择器、主题实时预览、会话恢复选择器、掩码 API Key 引导。
 - **八种工具**：`read_file`、`write_file`、`edit_file`、`list_dir`、
   `find_files`、`search_text`、`run_command`、`update_plan`。
-- **三种审批模式**：`ask`（默认）、`readonly`（只读规划）、`auto`。
-- **可恢复会话**：JSON 私有文件（`0600`），保存标题、计划、改动、用量与费用。
-- **智能上下文管理**：达到阈值自动摘要压缩旧对话，失败时安全裁剪；支持 `/compact`。
 - **可靠性**：兼容分片 SSE、缺少 `[DONE]` 的网关与 JSON 回退；仅在产生输出前对
   429/5xx 进行安全重试（遵守 `Retry-After`）；错误信息明确；支持优雅取消并清理
   子进程组。
-- **脚本化 CLI**：`aster run` 支持流式文本或 `--json`、管道输入、`--auto`、
-  `--read-only`、`--resume`。
-- **macOS Intel Catalina 构建**：预编译归档带 `minos 10.15`，无需任何额外运行时。
+- **脚本化 CLI**：`aster run` 支持流式文本或 `--json`、管道输入、`--read-only`/
+  `--plan`、`--auto`/`--build`、`--ask`、`--resume`。
 
 ## 平台支持
 
@@ -99,12 +124,12 @@ Aster 参考 [summertools](https://github.com/orgs/summertools/repositories) 的
 | --- | --- | --- |
 | macOS 10.15+ Intel（`x86_64`） | **首要目标** | 预编译归档最低系统 10.15；可用 Seatbelt 沙箱 |
 | macOS 11+ Apple Silicon（`aarch64`） | 支持 | 预编译归档；可用 Seatbelt 沙箱 |
-| Linux（`x86_64` / `aarch64`） | 从源码构建 | 有审批与工作区隔离；暂未提供系统级沙箱 |
+| Linux（`x86_64` / `aarch64`） | 从源码构建 | 有模式门控与工作区隔离；暂未提供系统级沙箱 |
 | Windows | 暂不支持 | 部分 `cfg` 兼容但未测试 |
 
-终端要求：UTF-8 环境、至少 58×16 字符；侧边栏在 104 列以上自动显示，窄终端自动
-隐藏。支持 truecolor（`COLORTERM=truecolor`）与 256 色回退；设置 `NO_COLOR` 时切换
-为无彩色修饰符主题。
+终端要求：UTF-8 环境、至少 58×16 字符；侧边栏在 104 列以上且高度足够时显示，窄终端
+自动隐藏。支持 truecolor（`COLORTERM=truecolor`）与 256 色自动回退；设置
+`NO_COLOR` 时切换为无彩色修饰符主题。
 
 ## 安装
 
@@ -113,13 +138,13 @@ Aster 参考 [summertools](https://github.com/orgs/summertools/repositories) 的
 仓库的 [`dist/`](dist) 目录已包含可直接使用的归档与校验文件：
 
 ```text
-dist/aster-v0.1.0-macos-x86_64.tar.gz     macOS 10.15+ · Intel
-dist/aster-v0.1.0-macos-aarch64.tar.gz    macOS 11+   · Apple Silicon
+dist/aster-v0.2.0-macos-x86_64.tar.gz     macOS 10.15+ · Intel
+dist/aster-v0.2.0-macos-aarch64.tar.gz    macOS 11+   · Apple Silicon
 dist/SHA256SUMS
 ```
 
 随仓库附带的 `install.sh` 离线可用、逻辑简单：按当前 Mac 架构选择归档 → 用
-`SHA256SUMS` 校验 SHA-256 → 只解压普通可执行文件 `aster` → 原子安装到
+`SHA256SUMS` 校验 SHA-256 → 只解压普通可执行文件 `aster` → 验证可运行 → 原子安装到
 `~/.local/bin`（或 `$ASTER_BIN_DIR`）。**不会使用 `sudo`，不会修改 shell 启动文件，
 不会执行归档内的任何脚本。**
 
@@ -145,7 +170,7 @@ export PATH="$HOME/.local/bin:$PATH"
 ```sh
 cd dist
 shasum -a 256 -c SHA256SUMS
-tar -xzf aster-v0.1.0-macos-x86_64.tar.gz
+tar -xzf aster-v0.2.0-macos-x86_64.tar.gz
 mkdir -p ~/.local/bin && mv aster ~/.local/bin/aster
 aster --version
 ```
@@ -231,7 +256,7 @@ aster models --refresh    # 内置预设 + 当前 provider 的实时模型目录
 
 ```sh
 cd ~/projects/my-app
-aster                     # 打开交互界面（新会话）
+aster                     # 打开交互界面（新会话，默认 BUILD 模式）
 aster chat --resume latest
 ```
 
@@ -241,23 +266,24 @@ aster chat --resume latest
 - `找出失败的测试并修复，然后重新运行`
 - `给 CLI 增加 --verbose 参数，更新 README 并验证`
 
-默认 `ask` 模式下，任何写文件或执行命令的操作都会弹出审批框：`y` 本次允许，`a`
-本回合内允许该工具（本次请求剩余调用不再逐一询问），`n`/`Esc` 拒绝。
+默认 **BUILD** 模式下，Aster 会自动编辑文件并执行沙箱内命令，不再逐次弹窗询问；
+按 `Tab` 可切换到 **PLAN**（只读规划），再按 `Tab` 回到 BUILD。输入 `/` 查看命令
+面板，`/theme` 切换主题，`/context` 查看上下文占用。
 
 ## Provider 与 API 调用说明
 
-| Provider | 套餐 | API Key 环境变量 | 默认 Chat 端点 | 默认模型 |
-| --- | --- | --- | --- | --- |
-| DeepSeek | 官方 API | `DEEPSEEK_API_KEY` | `https://api.deepseek.com/chat/completions` | `deepseek-flash` |
-| OpenCode | Go | `OPENCODE_API_KEY` | `https://opencode.ai/inference/go/openai/v1/chat/completions` | `glm-5.3` |
-| OpenCode | 按量付费 | `OPENCODE_API_KEY` | `https://opencode.ai/inference/openai/v1/chat/completions` | `glm-5.3` |
+| Provider | 套餐 | API Key 环境变量 | 默认 Chat 端点 | 默认模型 | 上下文 |
+| --- | --- | --- | --- | --- | --- |
+| DeepSeek | 官方 API | `DEEPSEEK_API_KEY` | `https://api.deepseek.com/chat/completions` | `deepseek-flash` | 1M |
+| OpenCode | Go | `OPENCODE_API_KEY` | `https://opencode.ai/inference/go/openai/v1/chat/completions` | `glm-5.3` | 1M |
+| OpenCode | 按量付费 | `OPENCODE_API_KEY` | `https://opencode.ai/inference/openai/v1/chat/completions` | `glm-5.3` | 1M |
 
 ### DeepSeek 官方 API
 
 - 默认 Base URL 为 `https://api.deepseek.com`，可用 `deepseek_base_url` 或
   `--base-url` 覆盖（支持 `/v1`、完整 `/chat/completions` 路径或本地代理）。
-- 内置模型：`deepseek-flash`（当前由 DeepSeek-V4.1-Flash-1214 提供）与
-  `deepseek-v4-pro`；账号支持的其它模型 id 可用 `/model <id>` 直接指定。
+- 内置模型：`deepseek-flash`（当前由 DeepSeek-V4.1-Flash-1214 提供，1M 上下文）与
+  `deepseek-v4-pro`（1M 上下文）；账号支持的其它模型 id 可用 `/model <id>` 指定。
 - 请求参数：
   - `thinking` 为 `on`/`off` 时发送 `thinking: {"type": "enabled" | "disabled"}`；
     `auto` 时不发送，沿用服务端默认值。
@@ -307,75 +333,149 @@ aster chat --resume latest
 
 运行 `aster` 或 `aster chat`。界面分为：
 
-- **顶栏**：Provider · 模型、审批模式徽标、工作区、费用/Token、上下文占用。
+- **顶栏**：Provider · 模型、模式徽标（`BUILD` / `PLAN` / `ASK`）、工作区、费用或
+  Token、以及实时上下文监控条（进度条 + 百分比 + 已用/预算）。
 - **对话区**：用户消息、流式 Markdown、思考过程、工具卡片、提示与错误。
-- **侧边栏**：`PLAN`（任务计划）、`CHANGES`（本次会话改动的文件账本）、
-  `USAGE`（请求数、Token、缓存、推理、费用、上下文估算）。`Ctrl+B` 开关，宽度低于
-  104 列时自动隐藏。
-- **输入框**：支持多行、按字素移动光标、括号粘贴、自动换行与历史记录。
+- **侧边栏**（104 列以上且高度足够）：`PLAN`、`CHANGES`、`CONTEXT`（进度条、
+  已用/预算、Provider 上报的 `last reply`）、`USAGE`。`Ctrl+B` 开关。
+- **命令面板**：输入 `/` 时浮在输入框上方，实时筛选并显示说明。
+- **输入框**：按模式着色的圆角边框和标题（`BUILD · auto tools · sandboxed`、
+  `PLAN · read-only planning`、`ASK · ask before changes`），支持多行、按字素移动
+  光标、括号粘贴、历史记录。
 - **底栏**：上下文相关提示、旋转指示器与耗时、短暂 Toast、滚动位置提示。
 
 ### 快捷键
 
 | 按键 | 作用 |
 | --- | --- |
-| `Enter` | 发送消息 / 执行斜杠命令 |
+| `Tab`（或 `Shift+Tab`） | 切换 **BUILD** ↔ **PLAN**；命令面板打开时改为补齐当前高亮命令 |
+| `/` | 打开斜杠命令引导与补齐面板 |
+| `↑` / `↓` | 在命令面板中选择命令；否则浏览单行输入历史 |
+| `Enter` | 发送消息；命令面板中执行高亮命令（必填参数命令自动填入 `/cmd `） |
 | `Ctrl+J` 或 `Alt+Enter` | 插入换行（多行输入） |
-| `Esc` | 取消当前运行；拒绝审批；空闲时清空输入 |
+| `Esc` | 关闭命令面板；取消当前运行；关闭浮层；空闲时清空输入 |
 | `Ctrl+C` | 取消当前运行；清空非空输入；空闲且输入为空时退出 |
 | `Ctrl+D` | 空闲且输入为空时退出 |
 | `PgUp` / `PgDn` | 按页滚动对话 |
 | `Ctrl+Home` / `Ctrl+End` | 跳到顶部 / 回到最新输出 |
 | `Ctrl+B` | 开关侧边栏 |
-| `↑` / `↓` | 单行输入时浏览历史 |
 | `Ctrl+A` / `Ctrl+E` | 行首 / 行尾 |
 | `Ctrl+U` / `Ctrl+K` / `Ctrl+W` | 删除到行首 / 行尾 / 前一个词 |
 | `Alt+B` / `Alt+F` 或 `Ctrl+←` / `Ctrl+→` | 按词移动 |
-| `Tab` | 插入两个空格 |
 
-审批弹窗中：`y` 本次允许，`a` 本回合内允许该工具，`n`/`Esc` 拒绝，
-`↑`/`↓`/`PgUp`/`PgDn` 滚动详情，`Ctrl+C` 取消整个回合。只读工具自动执行；
-`write_file`、`edit_file`、`run_command` 需要审批。
+浮层中：`↑`/`↓` 移动或预览，`PgUp`/`PgDn` 翻页，`Enter` 确认，`Esc` 取消/关闭。
+模型选择器可直接输入过滤；主题选择器中移动会实时预览整套界面，`Esc` 恢复原主题。
+可选 ASK 模式的审批弹窗中：`y` 本次允许，`a` 本回合内允许该工具，`n`/`Esc` 拒绝，
+`↑`/`↓`/`PgUp`/`PgDn` 滚动详情，`Ctrl+C` 取消整个回合。
+
+### 斜杠命令面板
+
+输入 `/` 会显示全部命令，继续输入自动按前缀过滤。`Enter` 立即执行高亮命令；
+需要参数的 `/rename`、`/resume` 会自动填入 `/rename ` 并关闭面板等待输入。`Tab`
+只补齐不执行：无参数命令补齐为完整命令，可带参数命令补齐后追加空格。`Esc` 先关闭
+面板并保留输入，再按一次 `Esc` 清空输入。
 
 ### 斜杠命令
 
 | 命令 | 说明 |
 | --- | --- |
 | `/help` | 帮助浮层 |
-| `/model` | 打开模型选择器（DeepSeek API / OpenCode Go / OpenCode 按量付费） |
-| `/model <id>` | 为当前 provider/套餐直接设置模型 id |
-| `/provider deepseek` / `/provider opencode [go\|payg]` | 切换 provider 或 OpenCode 套餐 |
-| `/mode [ask\|auto\|readonly]` | 查看或切换审批模式 |
+| `/model [id]` | 打开模型选择器（DeepSeek / OpenCode Go / OpenCode 按量付费）或直接设置 id |
+| `/provider [deepseek\|opencode] [go\|payg]` | 切换 provider 或 OpenCode 套餐（无参数打开模型选择器） |
+| `/theme [name]` | 打开带实时预览的主题选择器，或按名称/id 切换 |
+| `/mode [build\|plan\|ask]` | 查看或设置模式（`Tab` 在 BUILD/PLAN 间切换） |
+| `/plan` · `/build` | 直接切换到 PLAN 或 BUILD |
+| `/context` | 打开上下文监控（占用、分项拆解、最大消息） |
 | `/compact` | 手动摘要压缩更早的对话 |
-| `/new` | 开始新会话 |
+| `/new [title]` | 开始新会话 |
+| `/fork [title]` | 将当前对话分叉为新会话（新 id，保留原会话） |
+| `/rename <title>` | 重命名并保存当前会话 |
 | `/sessions` | 打开会话恢复选择器 |
 | `/resume <id\|latest>` | 直接恢复会话 |
+| `/export [path]` | 将会话导出为 Markdown（限工作区内；默认 `aster-session-<id8>.md`） |
+| `/init` | 让 Aster 分析仓库并生成/更新 `AGENTS.md`（BUILD 模式） |
 | `/retry` | 重试上一条请求（失败后恢复或让模型继续） |
 | `/reasoning` | 显示/隐藏思考过程 |
-| `/status` | Provider、端点、模式、工作区、用量、费用、计划与改动 |
+| `/status` | Provider、模型、模式、主题、工作区、用量、上下文、计划与改动 |
 | `/diff` | 列出本次会话改动的文件 |
 | `/connect` | 掩码输入并保存 API Key（`0600`） |
 | `/quit` | 退出 |
 
-### 审批模式
+别名：`/models` → `/model`，`/clear` → `/new`，`/auth`、`/login` → `/connect`，
+`/exit`、`/q` → `/quit`，`/?` → `/help`。
+
+### 模式
 
 | 模式 | 读取/搜索 | 编辑与命令 | 适用场景 |
 | --- | --- | --- | --- |
-| `ask`（默认） | 自动 | 每次询问，可升级为本回合内允许 | 日常开发 |
-| `readonly` | 自动 | 不提供给模型 | 代码理解、规划、不可信仓库、脚本 |
-| `auto` | 自动 | 自动批准 | 你信任的无人值守任务；macOS 上命令仍有 Seatbelt 沙箱 |
+| **BUILD（默认）** | 自动 | 自动批准、不弹窗；仍受工作区规则、命令护栏、密钥清理与 macOS Seatbelt 沙箱约束 | 可信仓库中的日常开发与自主任务 |
+| **PLAN** | 自动 | 不提供给模型；模型臆造调用也会被拦截 | 代码理解、规划、不可信仓库、脚本 |
+| **ASK（可选）** | 自动 | 每次询问，可升级为本回合内允许该工具 | 希望逐项确认每次改动时 |
 
-可用 `/mode`、`aster config set mode <mode>`，或 `chat`/`run` 的 `--auto` /
-`--read-only` 参数切换。
+`Tab` 在 BUILD ↔ PLAN 间切换；也可用 `/mode`、`aster config set mode <mode>`，或
+`--auto`/`--build`、`--read-only`/`--plan`、`--ask` 参数。ASK 模式下第一次按 `Tab`
+进入 PLAN，再按进入 BUILD。
+
+## 主题
+
+Aster 内置 11 套主题，全部以 RGB 定义；终端不支持 truecolor 时自动转换为最接近的
+xterm 256 色：
+
+| 主题 | Id | 说明 |
+| --- | --- | --- |
+| **One Atom Dark** | `one-atom-dark` | 默认 · 经典 Atom One Dark 蓝绿紫配色 |
+| One Light | `one-light` | Atom One Light，适合明亮环境 |
+| GitHub Dark | `github-dark` | GitHub 深色画布与高对比蓝色 |
+| GitHub Light | `github-light` | GitHub 浅色画布 |
+| Catppuccin Mocha | `catppuccin-mocha` | 柔和淡紫与粉彩 |
+| Tokyo Night | `tokyo-night` | 深靛蓝夜色与电光蓝紫 |
+| Dracula | `dracula` | 炭黑上的高饱和紫粉 |
+| Nord | `nord` | 北欧冷调蓝灰 |
+| Gruvbox Dark | `gruvbox-dark` | 温暖复古大地色 |
+| Rosé Pine | `rosé-pine`（`rose-pine`） | 深松绿上的柔和玫瑰金与鸢尾紫 |
+| Monokai | `monokai` | 经典高能青柠、粉红与青色 |
+
+- `/theme` 打开主题选择器：`↑`/`↓` 移动时**整套界面实时预览**，`Enter` 应用并写入
+  配置，`Esc` 恢复原主题。
+- `/theme Dracula`、`/theme "One Atom Dark"` 或
+  `aster config set theme one-light` 可直接切换。
+- `truecolor = "auto"`（默认）按 `COLORTERM` / 终端类型选择 RGB 或 256 色；
+  `truecolor = "on"` / `"off"` 强制执行；`NO_COLOR` 使用无彩色修饰符主题。
+
+## 上下文监控
+
+- DeepSeek `deepseek-flash` 与 `deepseek-v4-pro` 预设均为 **1M Token 上下文**；
+  OpenCode 内置预设同样为 1M，默认 `context_tokens = 1_000_000`（可配置范围
+  8,000–4,000,000）。
+- Aster 同时记录两种度量：
+  - **Provider 上报的 prompt Token**：最近一次模型响应返回的真实输入 Token 数，
+    最准确。
+  - **本地下一次请求估算**：系统提示词（含 `AGENTS.md`）、工具 Schema、消息、
+    压缩摘要、计划。
+  - 有效占用取二者较大值；压缩或裁剪后会重置 Provider 基线，直到下一次回复。
+- 监控入口：
+  - **顶栏**：彩色迷你进度条、百分比与 `已用/预算`（如 `ctx ░░░░░░   0% 2.2k/1M`）。
+  - **侧边栏 CONTEXT**：8 格进度条、百分比、已用/预算 Token，以及有回复后的
+    `last reply N actual`。
+  - **`/context`**：详细监控浮层，包含有效占用、Provider/本地来源、系统提示词/
+    项目说明/工具/对话/摘要/计划分项拆解、自动压缩阈值，以及占用最大的 5 条消息
+    （角色、序号、估算 Token、内容预览）。
+- **自动上下文压缩**：每次请求前有效占用超过预算的 75%（默认 1M 即 750k）时触发：
+  - 在用户消息边界切分较早的轮次，用非思考、无工具的静默请求生成摘要（最多 12,000
+    字符），替换为一条 system 摘要消息；近期轮次保持原文。
+  - 摘要失败时回退：先裁剪旧工具输出，再整组丢弃最老的完整用户轮次，保持
+    tool_call / tool_result 配对有效。
+  - `/compact` 在有多个用户轮次时强制摘要。
 
 ## 一次性执行与脚本化
 
 ```sh
 aster run "解释这个仓库的架构"
 aster run --read-only --json "列出 src/auth.rs 中风险较高的部分"
-aster run --auto "为 src/parser.rs 添加单元测试并运行"
+aster run "为 src/parser.rs 添加单元测试并运行"        # 默认 BUILD：无需审批提示
+aster run --ask "重构解析器"                           # 修改前逐项审批
 echo "总结项目中的 TODO" | aster run --read-only
-aster run --auto --resume latest "现在更新 README"
+aster run --resume latest "现在更新 README"
 ```
 
 - **流式模式**（默认）：助手回答实时输出到 `stdout`；工具活动、提示与审批询问输出到
@@ -385,7 +485,7 @@ aster run --auto --resume latest "现在更新 README"
 
 ```json
 {
-  "version": "0.1.0",
+  "version": "0.2.0",
   "session_id": "ses_…",
   "provider": "deepseek",
   "opencode_plan": "go",
@@ -401,10 +501,12 @@ aster run --auto --resume latest "现在更新 README"
 
 - `status` 取值：`completed`、`cancelled`、`max_steps`、`error`。
 - 退出码：`0` 完成（含达到步数上限但有部分进展）、`1` 运行/参数错误、`130` 被取消。
-- **无 TUI 时的审批**：`stdin` 是终端时会交互询问 `[y] 本次 / [a] 本回合内允许该工具 / [n] 拒绝`；
-  `stdin` 不是终端（CI、管道）时，所有修改类工具调用都会被**拒绝**并提示需要
-  `--auto`，只读问题仍可正常使用。`--read-only` 不会向模型提供修改类工具。
-  `--auto` 表示明确授权自动批准。
+- **`aster run` 的模式**：
+  - 默认 **BUILD** 自动执行修改类工具（macOS 上 Shell 仍在 Seatbelt 沙箱内），
+    不再需要 `--auto`。
+  - `--plan` / `--read-only` 进入只读 PLAN，不提供修改类工具。
+  - `--ask` 恢复审批询问；如果 `stdin` 不是终端则拒绝修改操作并给出提示，只读问题
+    仍可正常使用。
 - `Ctrl+C` / `SIGINT` 会优雅取消：杀掉沙箱内命令所在的进程组并以 `130` 退出，不会
   留下孤儿进程。
 - 未提供 prompt 参数时，`aster run` 从管道 `stdin` 读取最多 1 MiB 文本。
@@ -417,8 +519,8 @@ aster [--cwd DIR] [COMMAND]
 Commands:
   chat      打开交互式终端界面（无子命令时的默认行为）
   run       一次性执行并输出答案
-  models    列出内置模型；--refresh 获取实时目录
-  sessions  列出、查看或删除会话（也可用 rm）
+  models    列出内置模型及上下文；--refresh 获取实时目录
+  sessions  list / show / remove（rm）/ fork
   auth      set / status / clear API Key
   config    path / show / init / set
   doctor    离线诊断；--online 检查网络连通性
@@ -428,15 +530,17 @@ Commands:
 
 ```sh
 aster --cwd ~/projects/app chat
-aster run --provider deepseek --model deepseek-v4-pro --read-only "审查代码"
+aster run --provider deepseek --model deepseek-v4-pro --plan "审查代码"
 aster run --provider opencode --opencode-plan payg --model kimi-k3 "……"
-aster run --base-url http://127.0.0.1:8080/v1 --auto "……"   # 本地代理 / 测试
+aster run --base-url http://127.0.0.1:8080/v1 "……"          # 本地代理 / 测试
 aster sessions
 aster sessions show latest
+aster sessions fork latest --title "方案 B"
 aster sessions remove ses_0123456789abcdef01234567
 aster auth status
 aster config path
 aster config set context_tokens 64000
+aster config set theme tokyo-night
 aster config set deepseek_base_url https://api.deepseek.com
 ```
 
@@ -445,21 +549,23 @@ aster config set deepseek_base_url https://api.deepseek.com
 
 ## 工具说明
 
-| 工具 | 审批 | 说明 |
+| 工具 | 修改类 | 说明 |
 | --- | --- | --- |
-| `read_file` | 不需要 | 带行号的 UTF-8 文本读取，支持 `start_line`/`end_line` 分页（默认 200 行，最多 400 行，文件最大 2 MiB）；清理终端控制字符，保留 Tab 便于精确编辑。 |
-| `write_file` | 需要 | 创建/整体覆盖文件（最大 1 MiB），自动创建父目录；审批前显示 unified diff；原子写入并保留已有权限。 |
-| `edit_file` | 需要 | 精确字符串替换；找不到、不唯一、内容相同、二进制或过大都会拒绝；`replace_all` 必须显式指定；审批前显示 diff。 |
-| `list_dir` | 不需要 | 有界目录树（深度 1–4，默认 2；最多 400 项）；`.git`、`node_modules`、`target` 等只显示不深入；不跟随符号链接。 |
-| `find_files` | 不需要 | Glob 查找，跳过重型目录；不含 `/` 的模式匹配任意深度文件名（`*.rs`），含 `/` 的模式匹配相对路径（`src/**/*.rs`）。 |
-| `search_text` | 不需要 | 字面量或正则行搜索，支持 glob 与大小写开关，返回 `path:line: 内容`，最多 300 条。 |
-| `run_command` | 需要 | 在工作区根目录执行非交互 `/bin/sh -c`；安全策略护栏、环境变量清理、独立进程组、超时（默认 120 秒）、每流 1 MiB 捕获、macOS Seatbelt 沙箱。 |
-| `update_plan` | 不需要 | 更新可见任务计划（最多 20 步，`pending` / `in_progress` / `completed`）。 |
+| `read_file` | 否 | 带行号的 UTF-8 文本读取，支持 `start_line`/`end_line` 分页（默认 200 行，最多 400 行，文件最大 2 MiB）；清理终端控制字符，保留 Tab 便于精确编辑。 |
+| `write_file` | 是 | 创建/整体覆盖文件（最大 1 MiB），自动创建父目录；审批预览与 Ask 模式中显示 unified diff；原子写入并保留已有权限。 |
+| `edit_file` | 是 | 精确字符串替换；找不到、不唯一、内容相同、二进制或过大都会拒绝；`replace_all` 必须显式指定。 |
+| `list_dir` | 否 | 有界目录树（深度 1–4，默认 2；最多 400 项）；`.git`、`node_modules`、`target` 等只显示不深入；不跟随符号链接。 |
+| `find_files` | 否 | Glob 查找，跳过重型目录；不含 `/` 的模式匹配任意深度文件名（`*.rs`），含 `/` 的模式匹配相对路径（`src/**/*.rs`）。 |
+| `search_text` | 否 | 字面量或正则行搜索，支持 glob 与大小写开关，返回 `path:line: 内容`，最多 300 条。 |
+| `run_command` | 是 | 在工作区根目录执行非交互 `/bin/sh -c`；安全策略护栏、环境变量清理、独立进程组、超时（默认 120 秒）、每流 1 MiB 捕获、macOS Seatbelt 沙箱。 |
+| `update_plan` | 否 | 更新可见任务计划（最多 20 步，`pending` / `in_progress` / `completed`）。 |
 
-路径、符号链接、`.git`、文件大小与输出上限都在审批前校验；返回给模型的工具输出会被
-限制在 `max_tool_output`（默认 24,000 字符）之内。
+BUILD 模式下修改类工具自动执行；PLAN 模式下不向模型提供，并会在执行器层拦截臆造
+调用；ASK 模式下需要审批（本回合内可对同一工具选择始终允许）。路径、符号链接与
+`.git` 限制在工具执行前校验；返回给模型的工具输出限制在 `max_tool_output`（默认
+24,000 字符）以内。
 
-## 会话与上下文压缩
+## 会话与 Fork
 
 - 会话保存在 `$XDG_STATE_HOME/aster/sessions`（默认
   `~/.local/state/aster/sessions`）或 `$ASTER_HOME/sessions`，每个会话一个 JSON 文件，
@@ -467,16 +573,17 @@ aster config set deepseek_base_url https://api.deepseek.com
 - 会话 id 形如 `ses_<24 位十六进制>`，恢复会话时继续用同一个 id 作为 OpenCode
   `x-opencode-session`，保持网关路由与 prompt cache 稳定。
 - 保存内容：消息（含 DeepSeek 推理内容以便回传）、计划、改动账本、压缩摘要、用量与
-  费用。**绝不保存 API Key**；空会话不会出现在列表中。
+  费用、Provider 上报的 `last_prompt_tokens`、以及 fork 的 `parent_id`。**绝不保存
+  API Key**；空会话不会出现在列表中。
+- **Fork**（`/fork [title]` 或 `aster sessions fork <id|latest> [--title …]`）：
+  创建全新 id 的会话，复制对话、计划、压缩摘要与改动账本，重置用量与上下文计数并
+  记录父会话 id；TUI 立即切换到 fork，原会话保持不变。
+- **Rename**（`/rename <title>`）：更新标题并保存。
+- **Export**（`/export [path]`）：将 Markdown 记录导出到工作区内（默认
+  `aster-session-<id8>.md`，路径隔离与文件工具一致）；工具输出使用安全代码围栏，
+  推理内容折叠在 `<details>` 中。
 - `/retry`：如果上一轮在得到回答前失败，会重发上一条用户消息；否则请求模型继续/重试。
-- **自动上下文压缩**：每次请求前估算上下文，超过 `context_tokens`（默认 96,000）的
-  75% 时触发：
-  - 在用户消息边界切分较早的轮次，用非思考、无工具的静默请求生成摘要（最多 12,000
-    字符），替换为一条 system 摘要消息；近期轮次保持原文。
-  - 摘要请求失败时回退：先裁剪旧工具输出，再整组丢弃最老的完整用户轮次，保持
-    tool_call / tool_result 配对有效。
-  - 只有一个用户轮次时只做安全裁剪；`/compact` 在有多个用户轮次时强制摘要。
-- 界面中的上下文占用是估算值（ASCII 约 4 字符/Token，非 ASCII 保守计数）。
+- `/init`：请求模型阅读仓库并创建/更新 `AGENTS.md`（仅 BUILD 模式）。
 
 ## 配置
 
@@ -501,20 +608,23 @@ deepseek_base_url = ""           # 空 = https://api.deepseek.com
 opencode_base_url = ""           # 空 = 按套餐使用默认端点
 thinking = "auto"                # auto | on | off （仅 DeepSeek）
 effort = "auto"                  # auto | low | medium | high | xhigh | max
-mode = "ask"                     # ask | auto | readonly
+mode = "build"                   # build（默认，自动工具）| plan | ask
+theme = "one-atom-dark"          # 任意内置主题 id
 show_reasoning = true
 max_steps = 32                   # 每回合最大步数 1..=100
 max_retries = 3                  # 产出前 429/5xx 重试次数 0..=8
 command_timeout_secs = 120       # 默认命令超时 1..=3600
-context_tokens = 96000           # 上下文压缩预算 8000..=1000000
+context_tokens = 1000000         # 上下文预算 8000..=4000000（默认 1M）
 max_tool_output = 24000          # 返回模型的工具输出字符上限 1000..=200000
 max_tokens = 0                   # 0 = 服务端默认；否则 256..=393216
 sandbox = "auto"                 # auto | off（macOS Seatbelt）
 truecolor = "auto"               # auto | on | off（256 色回退）
 ```
 
-配置损坏或缺失时会安全回退到默认值并给出警告；越界数字会自动钳制。推荐用
-`aster config set <key> <value>` 单项修改，或编辑文件后运行 `aster doctor` 检查。
+配置损坏或缺失时会安全回退到默认值并给出警告；越界数字会自动钳制。旧配置中的
+`mode = "auto"` 会加载为 BUILD，`mode = "readonly"` 会加载为 PLAN。未知主题会给出
+警告并回退到 `one-atom-dark`。推荐用 `aster config set <key> <value>` 单项修改，或
+编辑文件后运行 `aster doctor` 检查。
 
 ### 凭据
 
@@ -532,8 +642,12 @@ truecolor = "auto"               # auto | on | off（256 色回退）
 完整威胁模型见 [SECURITY.md](SECURITY.md)。要点：
 
 - **工作区隔离**：文件工具对每个路径做规范化，拒绝目录穿越与外部绝对路径；解析
-  符号链接，阻止逃逸（写入时也拒绝悬空链接）；`.git` 内部对文件工具完全禁止读写；
-  写入采用同目录临时文件 + `fsync` + 原子改名，并保留权限。
+  符号链接，阻止逃逸（写入时也拒绝悬空链接）；`.git` 内部对文件工具完全禁止读写，
+  并且不允许把 `.git` 目录本身作为工作区；写入采用同目录临时文件 + `fsync` + 原子
+  改名，并保留权限。
+- **BUILD 自动但有边界**：默认 BUILD 不弹审批框，但每条命令仍经过安全策略护栏、
+  环境变量密钥清理、独立进程组超时/取消处理，以及 macOS Seatbelt 沙箱；PLAN 模式
+  阻断全部修改类工具；可选 ASK 模式恢复逐次审批。
 - **macOS Shell 沙箱**：`sandbox = "auto"` 时通过 `/usr/bin/sandbox-exec` 运行命令，
   生成的 Seatbelt 配置：
   - 只允许写工作区、临时目录、`/private/tmp`、`/dev/null` 以及常见开发下载缓存
@@ -545,10 +659,7 @@ truecolor = "auto"               # auto | on | off（256 色回退）
     `~/.gnupg`、`~/.kube`、`~/.docker`、钥匙串、浏览器配置、shell 历史与常见凭据
     文件。
   - 包含工作区的上级目录不会被误禁；路径经过转义，不经过 shell 插值。
-- **审批模式**：默认 `ask` 对每个修改类工具要求明确批准；`readonly` 直接不向模型
-  提供修改类工具；非交互 `aster run` 未加 `--auto` 时自动拒绝修改操作；`--auto`
-  必须在命令行显式给出。
-- **安全护栏**：即使在 `auto` 模式，命令策略也会拒绝提权（`sudo`/`su`/`doas`）、
+- **安全护栏**：即使在 BUILD 模式，命令策略也会拒绝提权（`sudo`/`su`/`doas`）、
   磁盘格式化/分区、直接写块设备、关机重启、关闭 SIP/Gatekeeper 以及 `rm -rf /`。
   这是防误操作护栏，不是安全边界。
 - **密钥处理**：子进程环境中名称含 `KEY`/`TOKEN`/`SECRET`/`PASSWORD`/`AUTH`/
@@ -562,7 +673,8 @@ truecolor = "auto"               # auto | on | off（256 色回退）
   退出、错误、信号与主线程 panic 时恢复终端，Worker 线程 panic 被捕获为回合错误。
 - **进程管理**：命令使用独立进程组；超时、取消、`SIGINT`/`SIGTERM`/`SIGHUP` 与 TUI
   退出都会杀掉整个进程组，不会留下孤儿命令。
-- **会话安全**：校验会话 id、32 MiB 读取上限、加载结构校验、`0600` 原子写入。
+- **会话安全**：校验会话 id 与父会话 id、32 MiB 读取上限、加载结构校验、`0600`
+  原子写入；`/export` 同样受工作区路径隔离约束。
 
 ## 开发与测试
 
@@ -577,48 +689,52 @@ sh scripts/build-release.sh
 
 - 单元测试：终端清理、SSE 分帧、Markdown 换行、输入编辑、工作区隔离、符号链接逃逸、
   `.git` 拒绝、工具参数/执行、Shell 策略、环境变量清理、进程组超时、真实 macOS
-  Seatbelt 配置、DeepSeek 推理回传、工具调用拼装等。
+  Seatbelt 配置、DeepSeek 推理回传、工具调用拼装、主题配色与 RGB→256 转换、斜杠命令
+  过滤/补齐、主题实时预览/应用/取消、Tab 切换 BUILD/PLAN、fork/rename/export 与
+  上下文辅助函数。
 - 集成测试（本地模拟 HTTP/1.1 服务端）：DeepSeek 流式工具调用与 `reasoning_content`
   回传、OpenCode 请求头与计费字段、`Retry-After` 重试、错误脱敏、流中断、截断的
-  工具调用不执行、审批拒绝/本回合内允许、只读工具列表、自动上下文压缩、流式取消、
-  CLI 文本/JSON 输出、非交互安全、会话恢复、`SIGINT` 子进程清理、`doctor` 与
-  `models --refresh`。
+  工具调用不执行、BUILD 无需审批执行、PLAN 拦截臆造修改、ASK 拒绝/本回合允许、
+  只读工具列表、自动上下文压缩、Provider prompt Token 记录、流式取消、CLI 文本/JSON
+  输出、CLI fork/恢复、`SIGINT` 子进程清理、`doctor` 与 `models --refresh`。
 - 渲染测试：20×8 到 140×40 的多种终端尺寸，覆盖欢迎页、对话、侧边栏、运行/滚动
-  底栏、审批弹窗、模型/会话选择器、掩码 Key 输入与信息浮层。
-- 另通过真实 PTY + 模拟服务端进行了 TUI 端到端冒烟验证：欢迎页、审批 `y`、流式
-  最终回答、`Ctrl+J` 多行输入、`/model` 过滤、`/status`、`/help`、`Esc` 取消、
-  `/sessions` 恢复、`/new` 与 `/quit`。
+  底栏、审批弹窗、斜杠命令面板、模型/会话/主题选择器、掩码 Key 输入、上下文监控与
+  信息浮层，以及 truecolor、256 色与无彩色三种主题。
+- 另通过真实 PTY + 模拟服务端进行了端到端冒烟验证：欢迎页、`/` 引导与过滤、BUILD
+  自动执行、主题实时预览、`Ctrl+J` 多行输入、`Tab` 切换 BUILD/PLAN 并持久化、
+  `/context`、`/fork`、`/rename`、`/export`、`/sessions`、`/new`、`Esc` 取消与恢复、
+  `/quit`。
 
 ## 项目结构
 
 ```text
 src/
   main.rs        精简入口（SIGPIPE、错误格式化）
-  cli.rs         clap 命令：chat、run、models、sessions、auth、config、doctor
-  config.rs      类型化配置、路径、覆盖项与校验
+  cli.rs         clap 命令：chat、run、models、sessions（含 fork）、auth、config、doctor
+  config.rs      类型化配置、路径、覆盖项与旧版 mode 兼容
   auth.rs        API Key 包装、环境变量/文件解析、私有存储
   provider.rs    Provider、套餐、端点规范化与 URL 安全校验
-  models.rs      内置模型预设与实时目录解析
+  models.rs      内置 1M 上下文模型预设与实时目录解析
   api.rs         Chat Completions 客户端：SSE 累积、重试、错误映射
   sse.rs         有界 Server-Sent Events 读取器
-  agent.rs       Agent 循环、工具审批、取消、上下文压缩、事件
+  agent.rs       Agent 循环、模式门控、工具审批、上下文压缩、事件
   prompt.rs      系统提示词与 AGENTS.md / ASTER.md 读取
-  session.rs     会话模型、校验、私有持久化
+  session.rs     会话模型、Fork、Markdown 导出、私有持久化
   tools/
     mod.rs       工具 Schema、参数校验、审批预览与执行
     workspace.rs 工作区路径隔离
     fs.rs        读写/编辑/列目录/查找/搜索与 diff
     shell.rs     命令策略护栏、Seatbelt 配置、进程组执行
   markdown.rs    Markdown/纯文本渲染与显示宽度换行
-  theme.rs       truecolor / 256 色 / NO_COLOR 主题
+  theme.rs       11 套 RGB 主题、自动 256 色转换、NO_COLOR
   input.rs       按字素移动的多行输入编辑器
-  app.rs         TUI 状态机、命令、浮层与按键处理
+  app.rs         TUI 状态机、斜杠面板、浮层、上下文监控与按键处理
   ui.rs          ratatui 渲染
   tui.rs         终端生命周期、信号与事件循环
   sanitize.rs    终端/双向字符清理与截断
 tests/
   integration.rs 模拟 HTTP 服务端 + Agent/CLI 端到端测试
-dist/            预编译 macOS 归档与 SHA256SUMS
+dist/            预编译 macOS v0.2.0 归档与 SHA256SUMS
 scripts/         发布构建脚本
 ```
 
@@ -628,17 +744,19 @@ scripts/         发布构建脚本
 ## 已知限制
 
 - **系统要求**：预编译包覆盖 macOS Intel 10.15+ 与 Apple Silicon 11+；Linux 从源码
-  构建暂无系统级沙箱，仍有审批与工作区规则。
+  构建暂无系统级沙箱，仍有模式门控与工作区规则。
 - **未签名二进制**：发布归档未做 Apple 公证，详见上文 Gatekeeper 提示。
-- **不是虚拟机**：`auto` 模式下模型仍可读取工作区文件并使用网络；Seatbelt 已被 Apple
-  标记为弃用（但 10.15 与当前 macOS 均仍提供）。请阅读 [SECURITY.md](SECURITY.md)。
+- **不是虚拟机**：默认 BUILD 模式会无提示地修改工作区文件、执行命令并可使用网络；
+  Seatbelt 限制文件写入并隐藏凭据存储，但不封锁网络。不可信仓库请使用 PLAN 或可选
+  ASK。Seatbelt 已被 Apple 标记为弃用（但 10.15 与当前 macOS 均仍提供）。请阅读
+  [SECURITY.md](SECURITY.md)。
 - **仅 Chat Completions 协议**：原生只支持 Responses 或 Anthropic Messages 的模型通过
   OpenCode Console 的 Chat Completions 转换接入；DeepSeek 使用其 OpenAI 兼容接口。
 - **暂不支持图片/PDF 输入、MCP、插件、子 Agent**；当前重点是把面向文本编码的核心
   循环在旧 Mac 上做到完整、可靠、安全。
 - **OpenCode 免费模型** 仅限官方 OpenCode 客户端，Aster 无法调用。
 - **模型目录会变化**：内置预设是快照，新模型请用 `aster models --refresh` 与
-  `/model <id>`。
+  `/model <id>`；自定义模型 id 使用配置的 `context_tokens` 预算（默认 1M）。
 - **等待慢模型时的取消**：需要等下一个流式分片到达（或请求结束）才生效；命令类工具
   在一个轮询周期内取消并杀掉进程组。
 

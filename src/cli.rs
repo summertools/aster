@@ -107,12 +107,15 @@ pub struct ModelArgs {
 
 #[derive(Args, Clone, Debug, Default)]
 pub struct ModeArgs {
-    /// Approve every tool call automatically (use with care)
-    #[arg(long, conflicts_with = "read_only")]
+    /// Build mode: auto-approve tools inside the sandbox (default unless config overrides)
+    #[arg(long, alias = "build", conflicts_with_all = ["read_only", "ask"])]
     pub auto: bool,
-    /// Read-only planning mode: only read/search tools are available
-    #[arg(long, conflicts_with = "auto")]
+    /// Plan mode: read-only; only read/search tools are available
+    #[arg(long, alias = "plan", conflicts_with_all = ["auto", "ask"])]
     pub read_only: bool,
+    /// Ask mode: request approval before edits and commands
+    #[arg(long, conflicts_with_all = ["auto", "read_only"])]
+    pub ask: bool,
 }
 
 impl ModelArgs {
@@ -134,9 +137,11 @@ impl ModelArgs {
             .transpose()?;
         let effort = self.effort.as_deref().map(Effort::parse).transpose()?;
         let mode_override = if mode.auto {
-            Some(Mode::Auto)
+            Some(Mode::Build)
         } else if mode.read_only {
-            Some(Mode::ReadOnly)
+            Some(Mode::Plan)
+        } else if mode.ask {
+            Some(Mode::Ask)
         } else {
             None
         };
@@ -213,6 +218,14 @@ pub enum SessionsCommand {
     Remove {
         /// Session id
         id: String,
+    },
+    /// Branch a saved session into a new session with a fresh id
+    Fork {
+        /// Session id, or `latest`
+        id: String,
+        /// Optional title for the new session
+        #[arg(long)]
+        title: Option<String>,
     },
 }
 
@@ -523,10 +536,10 @@ fn cmd_run(args: RunArgs, paths: &Paths) -> Result<ExitCode> {
         }
     }
     let (tx, rx) = mpsc::channel();
-    let approver: Approver = if mode == Mode::Auto {
-        crate::agent::auto_approver()
-    } else {
+    let approver: Approver = if mode == Mode::Ask {
         terminal_approver(args.quiet, Arc::clone(&cancel))
+    } else {
+        crate::agent::auto_approver()
     };
     let request = TurnRequest {
         config: config.clone(),
@@ -741,7 +754,13 @@ fn cmd_run(args: RunArgs, paths: &Paths) -> Result<ExitCode> {
 fn print_presets(title: &str, presets: &[crate::models::Preset]) {
     println!("{title}");
     for preset in presets {
-        println!("  {:<28} {:<26} {}", preset.id, preset.name, preset.note);
+        println!(
+            "  {:<28} {:<26} {:<6} {}",
+            preset.id,
+            preset.name,
+            format_context(u64::from(preset.context)),
+            preset.note
+        );
     }
     println!();
 }
@@ -897,6 +916,23 @@ fn cmd_sessions(args: SessionsArgs, paths: &Paths) -> Result<ExitCode> {
         SessionsCommand::Remove { id } => {
             let path = store.delete(&id)?;
             println!("Removed session {id} ({}).", path.display());
+        }
+        SessionsCommand::Fork { id, title } => {
+            let parent = store.resolve(&id)?;
+            if parent.messages.is_empty() {
+                return Err(AsterError::msg("cannot fork an empty session"));
+            }
+            let workspace =
+                current_workspace().unwrap_or_else(|_| PathBuf::from(&parent.workspace));
+            let mut fork = parent.fork(&workspace, title.as_deref());
+            store.save(&mut fork)?;
+            println!(
+                "Forked {} → {} ({})",
+                parent.id,
+                fork.id,
+                fork.title.as_deref().unwrap_or("Untitled")
+            );
+            println!("Resume it with `aster chat --resume {}`.", fork.id);
         }
     }
     Ok(ExitCode::SUCCESS)
@@ -1087,10 +1123,15 @@ fn cmd_doctor(args: DoctorArgs, paths: &Paths) -> ExitCode {
         config.model
     );
     println!(
-        "mode        {} · thinking {} · effort {}",
+        "mode        {} ({}) · thinking {} · effort {}",
         config.mode.label(),
+        config.mode.description(),
         config.thinking,
         config.effort
+    );
+    println!(
+        "theme       {} · context budget {} tokens",
+        config.theme, config.context_tokens
     );
     match resolve_endpoint(
         config.provider,
@@ -1244,13 +1285,14 @@ mod tests {
         let mode = ModeArgs {
             auto: false,
             read_only: true,
+            ask: false,
         };
         let overrides = args.to_overrides(&mode).unwrap();
         assert_eq!(overrides.provider, Some(ProviderKind::DeepSeek));
         assert_eq!(overrides.model.as_deref(), Some("deepseek-v4-pro"));
         assert_eq!(overrides.thinking, Some(ThinkingMode::Off));
         assert_eq!(overrides.effort, Some(Effort::Max));
-        assert_eq!(overrides.mode, Some(Mode::ReadOnly));
+        assert_eq!(overrides.mode, Some(Mode::Plan));
         let bad = ModelArgs {
             provider: Some("nope".to_owned()),
             ..ModelArgs::default()

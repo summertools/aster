@@ -353,7 +353,7 @@ fn deepseek_config(server: &MockServer) -> Config {
         provider: ProviderKind::DeepSeek,
         model: "deepseek-flash".to_owned(),
         deepseek_base_url: server.v1_base(),
-        mode: Mode::Auto,
+        mode: Mode::Build,
         max_retries: 0,
         sandbox: SandboxMode::Off,
         ..Config::default()
@@ -525,6 +525,7 @@ fn deepseek_streams_tool_call_executes_it_and_replays_reasoning_content() {
     assert_eq!(report.session.usage.usage.output_tokens, 30);
     assert_eq!(report.session.usage.usage.cached_tokens, 40);
     assert_eq!(report.session.usage.usage.reasoning_tokens, 7);
+    assert_eq!(report.session.last_prompt_tokens, 150);
     assert_eq!(report.session.changes.len(), 1);
     assert_eq!(report.session.changes[0].path, "note.txt");
     assert_eq!(report.session.changes[0].kind, "created");
@@ -679,7 +680,7 @@ fn opencode_request_uses_session_header_and_billing_metadata() {
         opencode_base_url: format!("{}/inference/go", server.origin()),
         thinking: aster::config::ThinkingMode::On, // must be ignored for OpenCode
         effort: aster::config::Effort::Auto,
-        mode: Mode::Auto,
+        mode: Mode::Build,
         max_retries: 0,
         sandbox: SandboxMode::Off,
         ..Config::default()
@@ -1101,7 +1102,7 @@ fn readonly_mode_does_not_offer_mutating_tools() {
         json!({"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14}),
     )]);
     let mut config = deepseek_config(&server);
-    config.mode = Mode::ReadOnly;
+    config.mode = Mode::Plan;
     let session = Session::new(
         &ws,
         ProviderKind::DeepSeek,
@@ -1357,7 +1358,7 @@ impl CliFixture {
 
     fn config_text(provider: &str, model: &str, base_url: &str) -> String {
         format!(
-            "provider = \"{provider}\"\nmodel = \"{model}\"\nmode = \"auto\"\nsandbox = \"off\"\nmax_retries = 0\ndisplayed = \"\"\ndeepseek_base_url = \"{base_url}\"\n"
+            "provider = \"{provider}\"\nmodel = \"{model}\"\nmode = \"build\"\nsandbox = \"off\"\nmax_retries = 0\ndisplayed = \"\"\ndeepseek_base_url = \"{base_url}\"\n"
         )
         .replace("displayed = \"\"\n", "")
     }
@@ -1631,7 +1632,7 @@ fn cli_run_denies_mutations_without_auto_when_not_interactive() {
         ),
     ]);
     let config = CliFixture::config_text("deepseek", "deepseek-flash", &server.v1_base())
-        .replace("mode = \"auto\"", "mode = \"ask\"");
+        .replace("mode = \"build\"", "mode = \"ask\"");
     fx.write_config(&config);
     let auth = fx.run_cli(
         &["auth", "set", "deepseek"],
@@ -1913,4 +1914,292 @@ fn cli_run_sigint_cancels_child_commands_and_exits_promptly() {
             );
         }
     }
+}
+
+#[test]
+fn build_mode_executes_mutations_without_asking_for_approval() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = test_paths(dir.path());
+    let ws = test_workspace(dir.path());
+    write_key(
+        &paths,
+        ProviderKind::DeepSeek,
+        "sk-test-build-key-1234567890",
+    );
+    let server = MockServer::sequence(vec![
+        MockResponse::sse(
+            &[
+                delta_chunk(
+                    json!({"tool_calls": [{"index": 0, "id": "call_build", "type": "function", "function": {"name": "write_file", "arguments": "{\"path\":\"built.txt\",\"content\":\"autonomous\\n\"}"}}]}),
+                    None,
+                ),
+                delta_chunk(json!({}), Some("tool_calls")),
+            ],
+            true,
+        ),
+        final_text_stream(
+            "Built without prompting.",
+            json!({"prompt_tokens": 30, "completion_tokens": 5, "total_tokens": 35}),
+        ),
+    ]);
+    let config = deepseek_config(&server); // Mode::Build
+    assert_eq!(config.mode, Mode::Build);
+    let session = Session::new(
+        &ws,
+        ProviderKind::DeepSeek,
+        OpenCodePlan::Go,
+        "deepseek-flash",
+    );
+    let request = TurnRequest {
+        config,
+        paths,
+        workspace: ws.clone(),
+        session,
+        kind: TurnKind::Chat,
+        input: Some("write built.txt".to_owned()),
+    };
+    let asked = Arc::new(Mutex::new(Vec::<ApprovalRequest>::new()));
+    let asked_clone = Arc::clone(&asked);
+    let approver: Approver = Arc::new(move |request| {
+        asked_clone.lock().unwrap().push(request);
+        ApprovalDecision::Deny
+    });
+    let report = run_turn(request, approver, Arc::new(AtomicBool::new(false)));
+    assert_eq!(report.outcome, TurnOutcome::Completed, "{:?}", report.error);
+    assert!(
+        asked.lock().unwrap().is_empty(),
+        "BUILD must not ask for approval"
+    );
+    assert_eq!(
+        fs::read_to_string(ws.join("built.txt")).unwrap(),
+        "autonomous\n"
+    );
+    assert_eq!(report.session.last_prompt_tokens, 30);
+}
+
+#[test]
+fn plan_mode_blocks_mutating_tool_calls_even_if_the_model_hallucinates_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = test_paths(dir.path());
+    let ws = test_workspace(dir.path());
+    write_key(
+        &paths,
+        ProviderKind::DeepSeek,
+        "sk-test-plan-key-1234567890",
+    );
+    let server = MockServer::sequence(vec![
+        MockResponse::sse(
+            &[
+                delta_chunk(
+                    json!({"tool_calls": [{"index": 0, "id": "call_plan", "type": "function", "function": {"name": "write_file", "arguments": "{\"path\":\"plan-evil.txt\",\"content\":\"should never exist\"}"}}]}),
+                    None,
+                ),
+                delta_chunk(json!({}), Some("tool_calls")),
+            ],
+            true,
+        ),
+        final_text_stream(
+            "I cannot edit in plan mode.",
+            json!({"prompt_tokens": 25, "completion_tokens": 6, "total_tokens": 31}),
+        ),
+    ]);
+    let mut config = deepseek_config(&server);
+    config.mode = Mode::Plan;
+    let session = Session::new(
+        &ws,
+        ProviderKind::DeepSeek,
+        OpenCodePlan::Go,
+        "deepseek-flash",
+    );
+    let request = TurnRequest {
+        config,
+        paths,
+        workspace: ws.clone(),
+        session,
+        kind: TurnKind::Chat,
+        input: Some("plan the change".to_owned()),
+    };
+    let report = run_turn(request, auto_approver(), Arc::new(AtomicBool::new(false)));
+    assert_eq!(report.outcome, TurnOutcome::Completed, "{:?}", report.error);
+    assert!(
+        !ws.join("plan-evil.txt").exists(),
+        "PLAN must never execute mutations"
+    );
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    let first = requests[0].json();
+    let offered: Vec<&str> = first["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["function"]["name"].as_str().unwrap())
+        .collect();
+    assert!(!offered.contains(&"write_file"));
+    assert!(!offered.contains(&"run_command"));
+    let second = requests[1].json();
+    let tool_message = second["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "tool")
+        .unwrap();
+    assert!(tool_message["content"]
+        .as_str()
+        .unwrap()
+        .contains("disabled in PLAN"));
+}
+
+#[test]
+fn cli_build_default_executes_mutation_without_auto_flag() {
+    let fx = CliFixture::new();
+    let server = MockServer::sequence(vec![
+        MockResponse::sse(
+            &[
+                delta_chunk(
+                    json!({"tool_calls": [{"index": 0, "id": "call_default", "type": "function", "function": {"name": "write_file", "arguments": "{\"path\":\"default-build.txt\",\"content\":\"ok\\n\"}"}}]}),
+                    None,
+                ),
+                delta_chunk(json!({}), Some("tool_calls")),
+            ],
+            true,
+        ),
+        final_text_stream(
+            "Default BUILD wrote the file.",
+            json!({"prompt_tokens": 20, "completion_tokens": 6, "total_tokens": 26}),
+        ),
+    ]);
+    fx.write_config(&CliFixture::config_text(
+        "deepseek",
+        "deepseek-flash",
+        &server.v1_base(),
+    ));
+    let auth = fx.run_cli(
+        &["auth", "set", "deepseek"],
+        Some("sk-cli-build-key-1234567890\n"),
+    );
+    assert!(auth.status.success());
+    let output = fx.run_cli(&["run", "create default-build.txt"], None);
+    assert!(output.status.success(), "stderr: {}", stderr_of(&output));
+    assert_eq!(stdout_of(&output), "Default BUILD wrote the file.\n");
+    assert_eq!(
+        fs::read_to_string(fx.workspace.join("default-build.txt")).unwrap(),
+        "ok\n"
+    );
+    let err = stderr_of(&output);
+    assert!(
+        !err.contains("approval"),
+        "BUILD should not mention approvals: {err}"
+    );
+}
+
+#[test]
+fn cli_plan_alias_and_explicit_ask_flag_work() {
+    let fx = CliFixture::new();
+    let server = MockServer::sequence(vec![final_text_stream(
+        "Planned only.",
+        json!({"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}),
+    )]);
+    fx.write_config(&CliFixture::config_text(
+        "deepseek",
+        "deepseek-flash",
+        &server.v1_base(),
+    ));
+    let auth = fx.run_cli(
+        &["auth", "set", "deepseek"],
+        Some("sk-cli-plan-key-1234567890\n"),
+    );
+    assert!(auth.status.success());
+    let output = fx.run_cli(&["run", "--plan", "plan only"], None);
+    assert!(output.status.success(), "stderr: {}", stderr_of(&output));
+    let body = server.requests()[0].json();
+    let names: Vec<&str> = body["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["function"]["name"].as_str().unwrap())
+        .collect();
+    assert!(!names.contains(&"write_file"));
+    assert!(body["messages"][0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("plan — read-only"));
+}
+
+#[test]
+fn cli_sessions_fork_branches_history_into_a_new_session_file() {
+    use aster::session::SessionStore;
+    let fx = CliFixture::new();
+    let server = MockServer::new(Arc::new(|request, _index| {
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        let last_user = body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|message| message["role"] == "user")
+            .and_then(|message| message["content"].as_str())
+            .unwrap_or("")
+            .to_owned();
+        if last_user == "first question" {
+            final_text_stream(
+                "First answer.",
+                json!({"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14}),
+            )
+        } else {
+            final_text_stream(
+                "Fork answer.",
+                json!({"prompt_tokens": 20, "completion_tokens": 4, "total_tokens": 24}),
+            )
+        }
+    }));
+    fx.write_config(&CliFixture::config_text(
+        "deepseek",
+        "deepseek-flash",
+        &server.v1_base(),
+    ));
+    let auth = fx.run_cli(
+        &["auth", "set", "deepseek"],
+        Some("sk-cli-fork-key-1234567890\n"),
+    );
+    assert!(auth.status.success());
+    let first = fx.run_cli(&["run", "first question"], None);
+    assert!(first.status.success(), "stderr: {}", stderr_of(&first));
+
+    let fork = fx.run_cli(&["sessions", "fork", "latest", "--title", "Branch B"], None);
+    assert!(fork.status.success(), "stderr: {}", stderr_of(&fork));
+    let fork_text = stdout_of(&fork);
+    assert!(fork_text.contains("Forked"), "{fork_text}");
+    let store = SessionStore::new(fx.aster_home.join("sessions"));
+    let sessions = store.list().unwrap();
+    assert_eq!(sessions.len(), 2);
+    let branch = sessions
+        .iter()
+        .find(|s| s.title == "Branch B")
+        .expect("forked session listed");
+    assert_ne!(
+        branch.id,
+        sessions
+            .iter()
+            .find(|s| s.title == "first question")
+            .unwrap()
+            .id
+    );
+    let forked = store.load(&branch.id).unwrap();
+    assert_eq!(forked.messages.len(), 2);
+    assert!(forked.parent_id.is_some());
+
+    let resumed = fx.run_cli(&["run", "--resume", &branch.id, "second question"], None);
+    assert!(resumed.status.success(), "stderr: {}", stderr_of(&resumed));
+    assert_eq!(stdout_of(&resumed), "Fork answer.\n");
+    let requests = server.requests();
+    let last = requests.last().unwrap().json();
+    let contents: Vec<&str> = last["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|message| message["content"].as_str())
+        .collect();
+    assert!(contents.contains(&"first question"));
+    assert!(contents.contains(&"First answer."));
+    assert!(contents.contains(&"second question"));
 }

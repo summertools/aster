@@ -71,11 +71,11 @@ pub fn build_system_prompt(
         Mode::Ask => {
             "ask — read-only tools run automatically; write_file, edit_file, and run_command require the user's approval. If a call is denied, adapt your approach or ask the user."
         }
-        Mode::Auto => {
-            "auto — every tool call is approved automatically. Stay inside the workspace and follow all safety rules; shell commands are sandboxed on macOS."
+        Mode::Build => {
+            "build — every tool call is approved automatically so you can work end-to-end without asking for permission. Stay inside the workspace and follow all safety rules; shell commands are sandboxed on macOS. Act autonomously, verify your work, and only stop when the task is complete."
         }
-        Mode::ReadOnly => {
-            "read-only — only read-only tools are available. Investigate thoroughly, then present a concrete plan. Do not claim to have made changes."
+        Mode::Plan => {
+            "plan — read-only planning mode. Only read-only tools are available; edits and shell commands are blocked. Investigate thoroughly, then present a concrete, step-by-step plan. Do not claim to have made changes."
         }
     };
     let mut prompt = format!(
@@ -163,9 +163,9 @@ mod tests {
             file_name: "AGENTS.md".to_owned(),
             content: "Use rustfmt.".to_owned(),
         };
-        let prompt = build_system_prompt(&ws, Mode::ReadOnly, Some(&instructions));
+        let prompt = build_system_prompt(&ws, Mode::Plan, Some(&instructions));
         assert!(prompt.contains("Aster"));
-        assert!(prompt.contains("read-only"));
+        assert!(prompt.contains("plan — read-only"));
         assert!(prompt.contains("Use rustfmt."));
         assert!(prompt.contains(&ws.root().display().to_string()));
     }

@@ -16,18 +16,23 @@ pub struct Preset {
     pub id: &'static str,
     pub name: &'static str,
     pub note: &'static str,
+    /// Context window in tokens (DeepSeek V4.1 / V4 Pro and current OpenCode
+    /// coding models are 1M).
+    pub context: u32,
 }
 
 pub const DEEPSEEK_MODELS: &[Preset] = &[
     Preset {
         id: "deepseek-flash",
         name: "DeepSeek Flash",
-        note: "fast everyday coding · thinking · low cost",
+        note: "fast everyday coding · thinking · low cost · 1M context",
+        context: 1_000_000,
     },
     Preset {
         id: "deepseek-v4-pro",
         name: "DeepSeek V4 Pro",
-        note: "deeper reasoning · stronger agent · higher cost",
+        note: "deeper reasoning · stronger agent · higher cost · 1M context",
+        context: 1_000_000,
     },
 ];
 
@@ -36,61 +41,73 @@ pub const OPENCODE_GO_MODELS: &[Preset] = &[
         id: "glm-5.3",
         name: "GLM-5.3",
         note: "balanced flagship · 1M context · generous Go allowance",
+        context: 1_000_000,
     },
     Preset {
         id: "deepseek-v4.1-flash",
         name: "DeepSeek V4.1 Flash",
         note: "fast and economical · 1M context",
+        context: 1_000_000,
     },
     Preset {
         id: "kimi-k3.1-pro",
         name: "Kimi K3.1 Pro",
         note: "strong long-horizon agent model",
+        context: 1_000_000,
     },
     Preset {
         id: "glm-5.3-flash",
         name: "GLM-5.3 Flash",
         note: "lighter, faster GLM",
+        context: 1_000_000,
     },
     Preset {
         id: "deepseek-v4.1-flash-fast",
         name: "DeepSeek V4.1 Flash Fast",
         note: "faster Flash tier",
+        context: 1_000_000,
     },
     Preset {
         id: "deepseek-v4-pro",
         name: "DeepSeek V4 Pro",
         note: "deeper reasoning",
+        context: 1_000_000,
     },
     Preset {
         id: "kimi-k3",
         name: "Kimi K3",
         note: "previous Kimi flagship",
+        context: 1_000_000,
     },
     Preset {
         id: "minimax-m3.1-flash",
         name: "MiniMax M3.1 Flash",
         note: "fast general-purpose agent model",
+        context: 1_000_000,
     },
     Preset {
         id: "step-5",
         name: "Step 5",
         note: "1M context · high throughput",
+        context: 1_000_000,
     },
     Preset {
         id: "glm-5.4",
         name: "GLM-5.4",
         note: "newer GLM release",
+        context: 1_000_000,
     },
     Preset {
         id: "minimax-m4",
         name: "MiniMax M4",
         note: "MiniMax flagship",
+        context: 1_000_000,
     },
     Preset {
         id: "mimo-v2.6-pro",
         name: "MiMo-V2.6-Pro",
         note: "capable mid-size model",
+        context: 1_000_000,
     },
 ];
 
@@ -99,51 +116,61 @@ pub const OPENCODE_PAYG_MODELS: &[Preset] = &[
         id: "glm-5.3",
         name: "GLM-5.3",
         note: "balanced flagship · 1M context",
+        context: 1_000_000,
     },
     Preset {
         id: "deepseek-v4.1-flash",
         name: "DeepSeek V4.1 Flash",
         note: "fast and economical · 1M context",
+        context: 1_000_000,
     },
     Preset {
         id: "deepseek-v4-pro",
         name: "DeepSeek V4 Pro",
         note: "deeper reasoning",
+        context: 1_000_000,
     },
     Preset {
         id: "kimi-k3",
         name: "Kimi K3",
         note: "long context coding model",
+        context: 1_000_000,
     },
     Preset {
         id: "kimi-k3.1-pro",
         name: "Kimi K3.1 Pro",
         note: "strong long-horizon agent model",
+        context: 1_000_000,
     },
     Preset {
         id: "glm-5.3-flash",
         name: "GLM-5.3 Flash",
         note: "lighter, faster GLM",
+        context: 1_000_000,
     },
     Preset {
         id: "qwen3.8-max",
         name: "Qwen3.8 Max",
         note: "Qwen flagship",
+        context: 1_000_000,
     },
     Preset {
         id: "minimax-m3",
         name: "MiniMax-M3",
         note: "general-purpose agent model",
+        context: 1_000_000,
     },
     Preset {
         id: "mistral-large-4",
         name: "Mistral Large 4",
         note: "Mistral flagship",
+        context: 1_000_000,
     },
     Preset {
         id: "deepseek-v4.1-flash-fast",
         name: "DeepSeek V4.1 Flash Fast",
         note: "faster Flash tier",
+        context: 1_000_000,
     },
 ];
 
@@ -192,6 +219,20 @@ pub fn bundled_choices() -> Vec<ModelChoice> {
         });
     }
     choices
+}
+
+/// Known context window for a bundled model id.
+pub fn context_window(provider: ProviderKind, plan: OpenCodePlan, id: &str) -> Option<u32> {
+    let list = match provider {
+        ProviderKind::DeepSeek => DEEPSEEK_MODELS,
+        ProviderKind::OpenCode => match plan {
+            OpenCodePlan::Go => OPENCODE_GO_MODELS,
+            OpenCodePlan::Payg => OPENCODE_PAYG_MODELS,
+        },
+    };
+    list.iter()
+        .find(|preset| preset.id == id)
+        .map(|preset| preset.context)
 }
 
 /// Display name for a model id, falling back to the id itself.

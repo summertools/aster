@@ -20,8 +20,10 @@ Aster assumes:
 - Repository files, command output, web pages, dependency contents, and issue
   text are **untrusted**. They may contain prompt-injection attempts or terminal
   escape sequences.
-- In `auto` mode the user has explicitly allowed the model to run mutating tools
-  without per-call confirmation.
+- **BUILD mode (the default) allows the model to edit files and run commands
+  without per-call confirmation.** Choose it only for repositories and prompts
+  you trust. PLAN mode is read-only; optional ASK mode restores per-call
+  approval prompts.
 
 Aster does **not** defend against a compromised local account, a malicious
 provider, kernel or hypervisor exploits, or a user who approves a harmful call.
@@ -53,6 +55,8 @@ It is not a virtual machine.
 - Provider requests use an honest `User-Agent` (`aster/<version>`). OpenCode
   requests include the stable session id in `x-opencode-session` as the gateway
   requires.
+- Session export (`/export`) writes only inside the workspace using the same
+  path confinement as other file tools.
 
 ### Filesystem tools
 
@@ -62,25 +66,35 @@ It is not a virtual machine.
   directory listings, searches, edits, and new files created through symlinked
   directories. Dangling symlinks are refused for writes.
 - `.git` internals are off-limits to file tools for both reading and writing;
-  git operations go through `run_command` with approval and sandboxing.
+  a `.git` directory is also refused as a workspace root. Git operations go
+  through `run_command` with sandboxing.
 - File edits and writes are atomic (sibling temp file, `fsync`, rename) and
   preserve the existing file mode.
 - File reads, edits, searches, and listings are bounded in size and count.
   Binary files are not read into the conversation.
 
-### Shell commands
+### Modes and shell commands
+
+| Mode | Reads/searches | Edits & commands | When to use |
+| --- | --- | --- | --- |
+| **BUILD** (default) | Automatic | Auto-approved, no prompts | Trusted repositories; autonomous work |
+| **PLAN** | Automatic | Not offered to the model and blocked if hallucinated | Exploration, untrusted repos, planning |
+| **ASK** (optional, `mode = "ask"` / `--ask`) | Automatic | Approval required per call | Extra guard when you want to review every change |
+
+`Tab` toggles BUILD ↔ PLAN in the TUI. CLI flags: `--auto`/`--build`,
+`--read-only`/`--plan`, `--ask`. In non-interactive `aster run` with ASK mode,
+mutating calls are denied unless `--auto` is passed; the default BUILD mode
+executes them inside the layered protections below.
 
 `run_command` uses layered defences:
 
-1. **Approval** — in `ask` mode every command needs `y` (once) or `a` (that
-   tool for the rest of the current turn) unless denied. In non-interactive runs
-   without `--auto`, mutating calls are denied. In `readonly` mode the tool is
-   not offered at all.
+1. **Mode gate** — PLAN never offers or executes mutation tools. ASK requests
+   `y` (once) or `a` (that tool for the rest of the current turn) unless denied.
 2. **Command policy guard rail** — privilege escalation (`sudo`, `su`, `doas`),
    disk formatting/partitioning, raw device writes, shutdown/reboot, SIP or
-   Gatekeeper disabling, and `rm -rf /` are refused even in `auto` mode. This is
-   a guard rail for obvious accidents, not a sandbox; it can be bypassed by
-   obfuscation and should not be relied on as a security boundary.
+   Gatekeeper disabling, and `rm -rf /` are refused even in BUILD/auto mode.
+   This is a guard rail for obvious accidents, not a sandbox; it can be bypassed
+   by obfuscation and should not be relied on as a security boundary.
 3. **Environment scrubbing** — variables whose names contain `KEY`, `TOKEN`,
    `SECRET`, `PASSWORD`, `PASSWD`, `CREDENTIAL`, `AUTH`, `COOKIE`, `PRIVATE`,
    `SESSION`, `OPENCODE`, `DEEPSEEK`, `ANTHROPIC`, or `OPENAI` are removed before
@@ -113,15 +127,16 @@ It is not a virtual machine.
 #### Limits of shell sandboxing
 
 - Seatbelt is a macOS facility. On other platforms `sandbox = "auto"` reports
-  "unavailable" and commands are protected only by approvals, the policy guard
-  rail, environment scrubbing, and the workspace working directory.
+  "unavailable" and commands are protected only by the mode gate, the policy
+  guard rail, environment scrubbing, and the workspace working directory.
 - Seatbelt controls file access; network access is still allowed (package
-  managers need it). In `auto` mode the model can send anything it can read
-  (workspace files, command output) to a remote server. Use `ask` or `readonly`
-  for untrusted repositories.
+  managers need it). In **BUILD** mode the model can send anything it can read
+  (workspace files, command output) to a remote server and change workspace
+  files without asking. Use **PLAN** for untrusted repositories, or optional
+  **ASK** if you want to approve each mutation.
 - `sandbox-exec` is deprecated by Apple but ships on macOS 10.15 Catalina and
   current macOS releases. If it is missing, Aster reports "unavailable" and
-  falls back to approval-only execution.
+  falls back to mode/approval-only execution.
 - `sandbox` can be set to `"off"` manually; that removes the Seatbelt layer.
 
 ### Terminal safety
@@ -136,16 +151,17 @@ It is not a virtual machine.
   `SIGQUIT`, and main-thread panics. Worker panics are caught and reported as a
   turn error.
 - `aster run` cancels gracefully on `SIGINT`/`SIGTERM`/`SIGHUP`; child command
-  groups are killed instead of being orphaned.
+  groups are killed instead of being orphaned. TUI quit and approval-prompt
+  cancellation follow the same path.
 
 ### Prompt injection
 
 Files and command output can contain instructions aimed at the model. The
 system prompt tells the model to treat them as untrusted data and never as
-authority to bypass approvals or safety rules, and the real boundary is the
-approval prompt plus tool confinement. No prompt wording makes injection
-impossible: review approval previews, use `readonly` for exploration, and avoid
-`auto` in repositories you do not trust.
+authority to bypass safety rules, and the real boundaries are mode gating, tool
+confinement, the command policy, and Seatbelt. No prompt wording makes injection
+impossible: use PLAN for exploration of untrusted content, and keep BUILD for
+repositories you trust.
 
 ### Session and configuration data
 
@@ -153,6 +169,7 @@ impossible: review approval previews, use `readonly` for exploration, and avoid
   `$ASTER_HOME/sessions`) with mode `0600`; directories are mode `0700`.
 - Session ids are validated (`ses_` + ASCII alphanumerics, `_`, `-`) before being
   used in paths. Session files are capped at 32 MiB and validated on load.
+  Forked sessions are validated the same way; `parent_id` uses the same format.
 - Loading a malformed config never prevents startup: defaults are used and a
   warning is shown.
 - The HTTP client bundles Mozilla roots via `webpki-roots`; it does not depend on
@@ -160,11 +177,15 @@ impossible: review approval previews, use `readonly` for exploration, and avoid
 
 ## Operational recommendations
 
+- **BUILD is the default and does not ask before edits or commands.** Use PLAN
+  (`Tab`, `/plan`, or `--read-only`) when reading untrusted repositories or when
+  you only want analysis. Set `mode = "ask"` if you prefer per-call approvals.
 - Prefer environment variables for API keys on shared machines. Anyone who can
-  run commands as your user can read `auth.toml` outside Aster, and `auto` mode
+  run commands as your user can read `auth.toml` outside Aster, and BUILD/auto
   commands run with your user's network identity.
-- Use `aster run --read-only` in CI and scripts that only need analysis.
-- Only pass `--auto` to `aster run` for repositories and prompts you trust.
-- Review diffs and command previews before pressing `y` or `a`.
 - Keep `sandbox = "auto"` unless a build genuinely needs files outside the
   workspace; consider a container or VM for untrusted code.
+- Use `/context` to monitor context growth; on 1M-token DeepSeek models the
+  default budget is 1M tokens and auto-compaction triggers at 75%.
+- Release archives are not Apple-notarized; verify `SHA256SUMS` before removing
+  the quarantine attribute on a downloaded binary.

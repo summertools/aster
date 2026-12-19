@@ -61,6 +61,13 @@ pub struct Session {
     pub usage: UsageTotals,
     #[serde(default)]
     pub changes: Vec<FileChange>,
+    /// Prompt tokens reported by the provider for the most recent completed
+    /// request. Zero until a response has been received or after compaction.
+    #[serde(default)]
+    pub last_prompt_tokens: u64,
+    /// Session this one was forked from, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
 }
 
 /// Lightweight metadata for session lists and pickers.
@@ -95,11 +102,45 @@ impl Session {
             summary: None,
             usage: UsageTotals::default(),
             changes: Vec::new(),
+            last_prompt_tokens: 0,
+            parent_id: None,
         }
     }
 
     pub fn touch(&mut self) {
         self.updated_at = now_unix();
+    }
+
+    /// Branch this conversation into a fresh session with a new id. Messages,
+    /// plan, compaction summary, and the change ledger are copied; usage and
+    /// context measurements start fresh.
+    pub fn fork(&self, workspace: &Path, title: Option<&str>) -> Self {
+        let now = now_unix();
+        let new_title = title
+            .map(one_line)
+            .filter(|text| !text.is_empty())
+            .unwrap_or_else(|| {
+                let base = self.title.as_deref().unwrap_or("session");
+                format!("Fork of {base}")
+            });
+        Self {
+            version: SESSION_VERSION,
+            id: format!("ses_{}", random_hex(12)),
+            title: Some(truncate_chars(&new_title, 72)),
+            created_at: now,
+            updated_at: now,
+            workspace: workspace.display().to_string(),
+            provider: self.provider,
+            opencode_plan: self.opencode_plan,
+            model: self.model.clone(),
+            messages: self.messages.clone(),
+            plan: self.plan.clone(),
+            summary: self.summary.clone(),
+            usage: UsageTotals::default(),
+            changes: self.changes.clone(),
+            last_prompt_tokens: 0,
+            parent_id: Some(self.id.clone()),
+        }
     }
 
     /// Append a user message and derive a title from the first one.
@@ -209,6 +250,16 @@ impl Session {
         if let Some(summary) = &self.summary {
             if summary.len() > 64 * 1024 {
                 return Err("session summary is too long".to_owned());
+            }
+        }
+        if let Some(parent) = &self.parent_id {
+            if !is_valid_session_id(parent) {
+                return Err("invalid parent session id".to_owned());
+            }
+        }
+        if let Some(title) = &self.title {
+            if title.len() > 512 {
+                return Err("session title is too long".to_owned());
             }
         }
         for (index, message) in self.messages.iter().enumerate() {
@@ -416,6 +467,130 @@ impl SessionStore {
         fs::remove_file(&path)?;
         Ok(path)
     }
+}
+
+/// Render a session as portable Markdown for `/export` and sharing.
+pub fn session_to_markdown(session: &Session) -> String {
+    use crate::sanitize::sanitize_keep_tabs;
+    use crate::tools::PlanStatus;
+    let mut out = String::new();
+    let title = session.title.as_deref().unwrap_or("Untitled session");
+    out.push_str(&format!("# {title}\n\n"));
+    out.push_str(&format!("- **Session**: `{}`\n", session.id));
+    out.push_str(&format!(
+        "- **Model**: {} / `{}` ({})\n",
+        session.provider, session.model, session.opencode_plan
+    ));
+    out.push_str(&format!("- **Workspace**: `{}`\n", session.workspace));
+    if let Some(parent) = &session.parent_id {
+        out.push_str(&format!("- **Forked from**: `{parent}`\n"));
+    }
+    out.push_str(&format!("- **Messages**: {}\n", session.messages.len()));
+    if session.usage.requests > 0 {
+        out.push_str(&format!(
+            "- **Usage**: {} request(s) · {} input / {} output tokens{}\n",
+            session.usage.requests,
+            session.usage.usage.input_tokens,
+            session.usage.usage.output_tokens,
+            session
+                .usage
+                .usage
+                .cost_usd
+                .map(|cost| format!(" · ${cost:.4}"))
+                .unwrap_or_default()
+        ));
+    }
+    if let Some(summary) = &session.summary {
+        out.push_str("\n## Compacted summary\n\n");
+        out.push_str(&sanitize_keep_tabs(summary));
+        out.push('\n');
+    }
+    if !session.plan.is_empty() {
+        out.push_str("\n## Plan\n\n");
+        for step in &session.plan {
+            let mark = match step.status {
+                PlanStatus::Pending => "[ ]",
+                PlanStatus::InProgress => "[~]",
+                PlanStatus::Completed => "[x]",
+            };
+            out.push_str(&format!("- {mark} {}\n", step.step));
+        }
+    }
+    if !session.changes.is_empty() {
+        out.push_str("\n## Changed files\n\n");
+        for change in &session.changes {
+            out.push_str(&format!(
+                "- `{}` (+{} -{}) · {}\n",
+                change.path, change.added, change.removed, change.kind
+            ));
+        }
+    }
+    out.push_str("\n## Conversation\n");
+    for message in &session.messages {
+        match message.role.as_str() {
+            "user" => {
+                out.push_str("\n### You\n\n");
+                out.push_str(&sanitize_keep_tabs(
+                    message.content.as_deref().unwrap_or(""),
+                ));
+                out.push('\n');
+            }
+            "assistant" => {
+                out.push_str("\n### Aster\n\n");
+                let content = message.content.as_deref().unwrap_or("").trim();
+                if !content.is_empty() {
+                    out.push_str(&sanitize_keep_tabs(content));
+                    out.push('\n');
+                }
+                if let Some(reasoning) = message
+                    .reasoning_content
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                {
+                    out.push_str("\n<details><summary>Reasoning</summary>\n\n");
+                    out.push_str(&sanitize_keep_tabs(reasoning));
+                    out.push_str("\n\n</details>\n");
+                }
+                if !message.tool_calls.is_empty() {
+                    out.push_str("\n**Tool calls**\n\n");
+                    for call in &message.tool_calls {
+                        out.push_str(&format!(
+                            "- `{}` `{}`\n",
+                            call.name,
+                            truncate_chars(&one_line(&call.arguments), 160)
+                        ));
+                    }
+                }
+            }
+            "tool" => {
+                let output = sanitize_keep_tabs(message.content.as_deref().unwrap_or(""));
+                let boundary = "`".repeat(longest_backtick_run(&output).max(2) + 1);
+                out.push_str(&format!(
+                    "\nTool result `{}`:\n\n{boundary}text\n",
+                    message.tool_call_id.as_deref().unwrap_or("?")
+                ));
+                out.push_str(&truncate_chars(&output, 8000));
+                out.push_str(&format!("\n{boundary}\n"));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn longest_backtick_run(text: &str) -> usize {
+    let mut longest = 0usize;
+    let mut current = 0usize;
+    for ch in text.chars() {
+        if ch == '`' {
+            current += 1;
+            longest = longest.max(current);
+        } else {
+            current = 0;
+        }
+    }
+    longest
 }
 
 /// Human-friendly relative time for session lists.
@@ -628,5 +803,72 @@ mod tests {
             vec![],
         ));
         assert_eq!(session.final_assistant_text().as_deref(), Some("final"));
+    }
+    #[test]
+    fn fork_copies_conversation_with_a_new_id_and_parent_link() {
+        let mut parent = Session::new(
+            Path::new("/tmp/project"),
+            ProviderKind::DeepSeek,
+            OpenCodePlan::Go,
+            "deepseek-flash",
+        );
+        parent.add_user("investigate the bug");
+        parent.add_assistant(ChatMessage::assistant(
+            Some("Found it.".to_owned()),
+            Some("reasoning".to_owned()),
+            vec![],
+        ));
+        parent.last_prompt_tokens = 1234;
+        let fork = parent.fork(Path::new("/tmp/project"), Some("Fix attempt B"));
+        assert_ne!(fork.id, parent.id);
+        assert!(is_valid_session_id(&fork.id));
+        assert_eq!(fork.parent_id.as_deref(), Some(parent.id.as_str()));
+        assert_eq!(fork.title.as_deref(), Some("Fix attempt B"));
+        assert_eq!(fork.messages, parent.messages);
+        assert_eq!(fork.last_prompt_tokens, 0);
+        assert_eq!(fork.usage.requests, 0);
+        fork.validate().unwrap();
+        let auto_title = parent.fork(Path::new("/tmp/project"), None);
+        assert_eq!(
+            auto_title.title.as_deref(),
+            Some("Fork of investigate the bug")
+        );
+    }
+
+    #[test]
+    fn session_markdown_export_contains_metadata_conversation_and_tool_outputs() {
+        let mut session = Session::new(
+            Path::new("/tmp/project"),
+            ProviderKind::OpenCode,
+            OpenCodePlan::Go,
+            "glm-5.3",
+        );
+        session.add_user("create a file");
+        session.add_assistant(ChatMessage::assistant(
+            None,
+            Some("planning".to_owned()),
+            vec![crate::api::ToolCall {
+                id: "call_1".to_owned(),
+                name: "write_file".to_owned(),
+                arguments: "{\"path\":\"a.txt\"}".to_owned(),
+            }],
+        ));
+        session
+            .messages
+            .push(ChatMessage::tool("call_1", "Wrote a.txt\n```nested```"));
+        session.add_assistant(ChatMessage::assistant(
+            Some("Done: created `a.txt`.".to_owned()),
+            Some("done reasoning".to_owned()),
+            vec![],
+        ));
+        let markdown = session_to_markdown(&session);
+        assert!(markdown.starts_with("# create a file"));
+        assert!(markdown.contains("`glm-5.3`"));
+        assert!(markdown.contains("### You"));
+        assert!(markdown.contains("### Aster"));
+        assert!(markdown.contains("Done: created `a.txt`."));
+        assert!(markdown.contains("<summary>Reasoning</summary>"));
+        assert!(markdown.contains("````text"));
+        assert!(markdown.contains("Wrote a.txt"));
     }
 }

@@ -115,28 +115,29 @@ impl fmt::Display for Effort {
     }
 }
 
-/// Tool approval policy.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+/// Interaction mode.
+///
+/// * **Build** (default) — every tool is approved automatically. Shell commands
+///   remain confined by the workspace boundary, command policy, and the macOS
+///   Seatbelt sandbox.
+/// * **Plan** — read-only planning: mutation tools are not offered or executed.
+/// * **Ask** — legacy conservative mode where mutating tools request approval.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Mode {
-    /// Reads run freely; edits and shell commands ask for approval.
-    #[default]
     Ask,
-    /// Every tool is approved automatically. Mutating commands remain confined
-    /// by the workspace boundary and, on macOS, the Seatbelt sandbox.
-    Auto,
-    /// Read-only planning mode: mutation tools are not offered at all.
-    ReadOnly,
+    #[default]
+    Build,
+    Plan,
 }
 
 impl Mode {
     pub fn parse(value: &str) -> Result<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
-            "ask" | "default" => Ok(Self::Ask),
-            "auto" | "yolo" | "unattended" => Ok(Self::Auto),
-            "readonly" | "read-only" | "plan" | "ro" => Ok(Self::ReadOnly),
+            "ask" | "approve" | "approval" => Ok(Self::Ask),
+            "build" | "default" | "auto" | "yolo" | "unattended" => Ok(Self::Build),
+            "plan" | "readonly" | "read-only" | "ro" => Ok(Self::Plan),
             other => Err(AsterError::config(format!(
-                "invalid mode '{other}' (expected ask, auto, or readonly)"
+                "invalid mode '{other}' (expected build, plan, or ask)"
             ))),
         }
     }
@@ -144,23 +145,58 @@ impl Mode {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Ask => "ask",
-            Self::Auto => "auto",
-            Self::ReadOnly => "readonly",
+            Self::Build => "build",
+            Self::Plan => "plan",
         }
     }
 
     pub const fn label(self) -> &'static str {
         match self {
             Self::Ask => "ASK",
-            Self::Auto => "AUTO",
-            Self::ReadOnly => "READ-ONLY",
+            Self::Build => "BUILD",
+            Self::Plan => "PLAN",
         }
+    }
+
+    /// Short explanation for status output, the UI, and help.
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Ask => "asks before edits and commands",
+            Self::Build => "tools auto-approved; workspace + Seatbelt sandbox",
+            Self::Plan => "read-only planning; no file edits or commands",
+        }
+    }
+
+    pub const fn is_build(self) -> bool {
+        matches!(self, Self::Build)
+    }
+
+    pub const fn is_plan(self) -> bool {
+        matches!(self, Self::Plan)
     }
 }
 
 impl fmt::Display for Mode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
+    }
+}
+
+impl Serialize for Mode {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for Mode {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Mode::parse(&raw).map_err(serde::de::Error::custom)
     }
 }
 
@@ -236,6 +272,7 @@ pub struct Config {
     pub thinking: ThinkingMode,
     pub effort: Effort,
     pub mode: Mode,
+    pub theme: String,
     pub show_reasoning: bool,
     pub max_steps: u32,
     pub max_retries: u32,
@@ -257,12 +294,13 @@ impl Default for Config {
             opencode_base_url: String::new(),
             thinking: ThinkingMode::Auto,
             effort: Effort::Auto,
-            mode: Mode::Ask,
+            mode: Mode::Build,
+            theme: crate::theme::DEFAULT_THEME_ID.to_owned(),
             show_reasoning: true,
             max_steps: 32,
             max_retries: 3,
             command_timeout_secs: 120,
-            context_tokens: 96_000,
+            context_tokens: 1_000_000,
             max_tool_output: 24_000,
             max_tokens: 0,
             sandbox: SandboxMode::Auto,
@@ -463,6 +501,19 @@ impl Config {
         }
         self.deepseek_base_url = self.deepseek_base_url.trim().to_owned();
         self.opencode_base_url = self.opencode_base_url.trim().to_owned();
+        match crate::theme::canonical_theme_id(&self.theme) {
+            Some(id) => self.theme = id.to_owned(),
+            None => {
+                let fallback = crate::theme::DEFAULT_THEME_ID;
+                if !self.theme.trim().is_empty() {
+                    warnings.push(format!(
+                        "theme '{}' was not found; using {fallback}",
+                        self.theme.trim()
+                    ));
+                }
+                self.theme = fallback.to_owned();
+            }
+        }
         clamp_with_warning(&mut self.max_steps, 1, 100, "max_steps", &mut warnings);
         clamp_with_warning(&mut self.max_retries, 0, 8, "max_retries", &mut warnings);
         clamp_with_warning(
@@ -475,7 +526,7 @@ impl Config {
         clamp_with_warning(
             &mut self.context_tokens,
             8_000,
-            1_000_000,
+            4_000_000,
             "context_tokens",
             &mut warnings,
         );
@@ -556,6 +607,17 @@ impl Config {
             "thinking" => self.thinking = ThinkingMode::parse(value)?,
             "effort" => self.effort = Effort::parse(value)?,
             "mode" => self.mode = Mode::parse(value)?,
+            "theme" => {
+                let Some(id) = crate::theme::canonical_theme_id(value) else {
+                    let names: Vec<&str> =
+                        crate::theme::THEMES.iter().map(|spec| spec.id).collect();
+                    return Err(AsterError::config(format!(
+                        "unknown theme '{value}' (available: {})",
+                        names.join(", ")
+                    )));
+                };
+                self.theme = id.to_owned();
+            }
             "show_reasoning" => self.show_reasoning = parse_bool(value)?,
             "max_steps" => self.max_steps = parse_u32(value, "max_steps")?,
             "max_retries" => self.max_retries = parse_u32(value, "max_retries")?,
@@ -571,7 +633,7 @@ impl Config {
             "truecolor" => self.truecolor = ColorMode::parse(value)?,
             other => {
                 return Err(AsterError::config(format!(
-                    "unknown setting '{other}' (known: provider, model, opencode_plan, deepseek_base_url, opencode_base_url, thinking, effort, mode, show_reasoning, max_steps, max_retries, command_timeout_secs, context_tokens, max_tool_output, max_tokens, sandbox, truecolor)"
+                    "unknown setting '{other}' (known: provider, model, opencode_plan, deepseek_base_url, opencode_base_url, thinking, effort, mode, theme, show_reasoning, max_steps, max_retries, command_timeout_secs, context_tokens, max_tool_output, max_tokens, sandbox, truecolor)"
                 )));
             }
         }
@@ -695,9 +757,10 @@ mod tests {
         assert_eq!(config.provider, ProviderKind::OpenCode);
         assert_eq!(config.opencode_plan, OpenCodePlan::Go);
         assert_eq!(config.model, "glm-5.3");
-        assert_eq!(config.mode, Mode::Ask);
+        assert_eq!(config.mode, Mode::Build);
+        assert_eq!(config.theme, "one-atom-dark");
         assert_eq!(config.max_steps, 32);
-        assert_eq!(config.context_tokens, 96_000);
+        assert_eq!(config.context_tokens, 1_000_000);
     }
 
     #[test]
@@ -741,6 +804,42 @@ mod tests {
         let loaded = Config::load(&paths);
         assert_eq!(loaded.config, config);
         assert!(loaded.warnings.is_empty());
+    }
+
+    #[test]
+    fn legacy_mode_values_deserialize_and_new_modes_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::from_root(dir.path());
+        fs::write(&paths.config_file, "mode = \"auto\"\n").unwrap();
+        assert_eq!(Config::load(&paths).config.mode, Mode::Build);
+        fs::write(&paths.config_file, "mode = \"readonly\"\n").unwrap();
+        assert_eq!(Config::load(&paths).config.mode, Mode::Plan);
+        fs::write(&paths.config_file, "mode = \"ask\"\n").unwrap();
+        assert_eq!(Config::load(&paths).config.mode, Mode::Ask);
+        let mut config = Config::default();
+        config.set("mode", "plan").unwrap();
+        assert_eq!(config.mode, Mode::Plan);
+        config.set("mode", "build").unwrap();
+        assert_eq!(config.mode, Mode::Build);
+        assert!(config.set("mode", "nonsense").is_err());
+        let text = toml::to_string(&config).unwrap();
+        assert!(text.contains("mode = \"build\""));
+        assert!(text.contains("theme = \"one-atom-dark\""));
+    }
+
+    #[test]
+    fn theme_setting_accepts_names_and_rejects_unknown() {
+        let mut config = Config::default();
+        config.set("theme", "Dracula").unwrap();
+        assert_eq!(config.theme, "dracula");
+        config.set("theme", "One Atom Dark").unwrap();
+        assert_eq!(config.theme, "one-atom-dark");
+        let error = config
+            .set("theme", "no-such-theme")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("available"));
+        assert!(error.contains("one-atom-dark"));
     }
 
     #[test]

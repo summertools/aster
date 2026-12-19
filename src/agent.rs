@@ -19,7 +19,7 @@ use crate::api::{
     ApiClient, ApiError, ApiErrorKind, ChatMessage, CompletionResult, Delta, ToolCall,
 };
 use crate::auth::AuthStore;
-use crate::config::{Config, Paths};
+use crate::config::{Config, Mode, Paths};
 use crate::prompt::{build_system_prompt, estimate_prompt_tokens, load_project_instructions};
 use crate::provider::{resolve_endpoint, ProviderKind};
 use crate::sanitize::{
@@ -406,6 +406,13 @@ fn context_estimate(session: &Session, system: &str, tools_tokens: usize) -> usi
     estimate_prompt_tokens(system) + tools_tokens + session.estimated_tokens() + 32
 }
 
+/// Best available estimate of the next request's prompt size: the local
+/// heuristic, or the provider-reported prompt tokens of the last response if
+/// that is larger.
+fn effective_context_estimate(session: &Session, system: &str, tools_tokens: usize) -> usize {
+    context_estimate(session, system, tools_tokens).max(session.last_prompt_tokens as usize)
+}
+
 fn api_error_to_result(error: ApiError, cancel: &AtomicBool) -> TurnResult {
     if error.kind == ApiErrorKind::Cancelled || cancel.load(Ordering::Relaxed) {
         TurnResult::Cancelled
@@ -439,7 +446,7 @@ fn run_chat(
         }
 
         // Automatic context management before each request.
-        let mut estimate = context_estimate(session, system, tools_tokens);
+        let mut estimate = effective_context_estimate(session, system, tools_tokens);
         if estimate > threshold {
             notice(
                 tx,
@@ -464,7 +471,7 @@ fn run_chat(
                 Ok(None) => {}
                 Err(error) => return api_error_to_result(error, cancel),
             }
-            estimate = context_estimate(session, system, tools_tokens);
+            estimate = effective_context_estimate(session, system, tools_tokens);
             if estimate > budget {
                 let trimmed = trim_to_budget(session, budget * 2 / 3);
                 if trimmed > 0 {
@@ -503,6 +510,11 @@ fn run_chat(
         }
 
         if let Some(usage) = &result.usage {
+            if usage.input_tokens > 0 {
+                // Provider-reported prompt size for the request we just made:
+                // the most accurate context measurement available.
+                session.last_prompt_tokens = usage.input_tokens;
+            }
             session.usage.add(usage);
             send(tx, AgentEvent::UsageUpdated(session.usage.clone()));
         }
@@ -689,8 +701,41 @@ fn run_chat(
                 },
             );
 
+            // Never execute mutation tools in PLAN mode, even if a model
+            // hallucinates a tool call that was not offered in the schema.
+            if !kind.available_in(config.mode) {
+                let outcome = ToolOutcome::failure(
+                    format!("{} blocked", kind.name()),
+                    format!(
+                        "Error: {} is disabled in PLAN (read-only) mode. Switch to BUILD with Tab (or /build) before editing files or running commands.",
+                        kind.name()
+                    ),
+                );
+                send(
+                    tx,
+                    AgentEvent::ToolFinished {
+                        call_id: call.id.clone(),
+                        name: call.name.clone(),
+                        status: ToolViewStatus::Error,
+                        summary: outcome.summary.clone(),
+                        detail: Some(outcome.output.clone()),
+                        duration_ms: started.elapsed().as_millis() as u64,
+                        change: None,
+                    },
+                );
+                session.messages.push(ChatMessage::tool(
+                    call.id.clone(),
+                    bound_tool_output(&outcome.output, config.max_tool_output),
+                ));
+                let _ = store.save(session);
+                continue;
+            }
+
             let mut denied = false;
-            if prepared.needs_approval() && !allowed_session.contains(&kind) {
+            if config.mode == Mode::Ask
+                && prepared.needs_approval()
+                && !allowed_session.contains(&kind)
+            {
                 if let Some(request) = prepared.approval_request() {
                     let decision = approver(request);
                     if cancel.load(Ordering::Relaxed) {
@@ -820,12 +865,12 @@ fn run_compact(
         return TurnResult::Cancelled;
     }
     let budget = config.context_tokens as usize;
-    let before = context_estimate(session, system, tools_tokens);
+    let before = effective_context_estimate(session, system, tools_tokens);
     let report = match compact_session(api, session, budget, true, tx, cancel) {
         Ok(report) => report,
         Err(error) => return api_error_to_result(error, cancel),
     };
-    let after = context_estimate(session, system, tools_tokens);
+    let after = effective_context_estimate(session, system, tools_tokens);
     match report {
         Some(report) => {
             let _ = store.save(session);
@@ -955,6 +1000,9 @@ fn trim_to_budget(session: &mut Session, target_tokens: usize) -> usize {
     // 1. Replace the oldest large tool outputs with a short marker.
     loop {
         if session.estimated_tokens() <= target_tokens {
+            if trimmed > 0 {
+                session.last_prompt_tokens = 0;
+            }
             return trimmed;
         }
         let candidate = session.messages.iter().position(|message| {
@@ -1003,6 +1051,9 @@ fn trim_to_budget(session: &mut Session, target_tokens: usize) -> usize {
                 message.reasoning_content = None;
             }
         }
+    }
+    if trimmed > 0 {
+        session.last_prompt_tokens = 0;
     }
     trimmed
 }
@@ -1062,6 +1113,7 @@ fn compact_session(
             let dropped = older.len();
             session.messages = recent;
             session.summary = Some(summary);
+            session.last_prompt_tokens = 0;
             session.touch();
             let mut trimmed = 0usize;
             if session.estimated_tokens() > budget * 3 / 4 {
@@ -1184,9 +1236,11 @@ mod tests {
         for turn in 1..=3 {
             session.messages.extend(message_pair(turn, 4000));
         }
+        session.last_prompt_tokens = 50_000;
         let before = session.estimated_tokens();
         let trimmed = trim_to_budget(&mut session, before / 3);
         assert!(trimmed > 0);
+        assert_eq!(session.last_prompt_tokens, 0);
         assert!(session.estimated_tokens() < before);
         // Validate structural tool pairing after trimming.
         session.validate().unwrap();

@@ -20,12 +20,15 @@ use crate::agent::{
 use crate::auth::AuthStore;
 use crate::config::{Config, Mode, Paths};
 use crate::input::InputEditor;
-use crate::models::{bundled_choices, display_name, ModelChoice};
+use crate::models::{bundled_choices, ModelChoice};
+use crate::prompt::{build_system_prompt, estimate_prompt_tokens, load_project_instructions};
 use crate::provider::{resolve_endpoint, OpenCodePlan, ProviderKind};
 use crate::sanitize::{one_line, short_inline, truncate_chars};
-use crate::session::{format_age, Session, SessionStore, SessionSummary};
-use crate::theme::Theme;
-use crate::tools::{ApprovalRequest, FileChange, PlanStatus};
+use crate::session::{format_age, session_to_markdown, Session, SessionStore, SessionSummary};
+use crate::theme::{self, Theme};
+use crate::tools::workspace::Workspace;
+use crate::tools::{tool_specs, ApprovalRequest, FileChange, PlanStatus};
+use crate::util::atomic_write;
 
 const TOAST_SECONDS: u64 = 4;
 const MAX_HISTORY: usize = 100;
@@ -134,7 +137,214 @@ pub enum Overlay {
         value: String,
         error: Option<String>,
     },
+    Themes {
+        selected: usize,
+        original: String,
+    },
 }
+
+/// One entry in the slash-command palette.
+#[derive(Clone, Copy, Debug)]
+pub struct SlashCommandSpec {
+    pub name: &'static str,
+    pub aliases: &'static [&'static str],
+    pub args: &'static str,
+    pub description: &'static str,
+    /// The command cannot run without arguments; Enter/Tab fill `/name `.
+    pub needs_arg: bool,
+    /// The command accepts optional arguments; Tab adds a trailing space.
+    pub takes_args: bool,
+}
+
+/// Slash commands shown in the input guidance popup.
+pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
+    SlashCommandSpec {
+        name: "help",
+        aliases: &["?"],
+        args: "",
+        description: "Show keys, commands, and modes",
+        needs_arg: false,
+        takes_args: false,
+    },
+    SlashCommandSpec {
+        name: "model",
+        aliases: &["models"],
+        args: "[id]",
+        description: "Pick a model or set an id directly",
+        needs_arg: false,
+        takes_args: true,
+    },
+    SlashCommandSpec {
+        name: "theme",
+        aliases: &[],
+        args: "[name]",
+        description: "Preview and switch built-in colour themes",
+        needs_arg: false,
+        takes_args: true,
+    },
+    SlashCommandSpec {
+        name: "mode",
+        aliases: &[],
+        args: "[build|plan|ask]",
+        description: "Show or set the mode (Tab toggles Build/Plan)",
+        needs_arg: false,
+        takes_args: true,
+    },
+    SlashCommandSpec {
+        name: "context",
+        aliases: &[],
+        args: "",
+        description: "Monitor context usage, breakdown, and largest messages",
+        needs_arg: false,
+        takes_args: false,
+    },
+    SlashCommandSpec {
+        name: "compact",
+        aliases: &[],
+        args: "",
+        description: "Summarise earlier turns to free context",
+        needs_arg: false,
+        takes_args: false,
+    },
+    SlashCommandSpec {
+        name: "new",
+        aliases: &["clear"],
+        args: "[title]",
+        description: "Start a fresh session",
+        needs_arg: false,
+        takes_args: true,
+    },
+    SlashCommandSpec {
+        name: "fork",
+        aliases: &[],
+        args: "[title]",
+        description: "Branch this conversation into a new session",
+        needs_arg: false,
+        takes_args: true,
+    },
+    SlashCommandSpec {
+        name: "sessions",
+        aliases: &[],
+        args: "",
+        description: "Open the session resume picker",
+        needs_arg: false,
+        takes_args: false,
+    },
+    SlashCommandSpec {
+        name: "resume",
+        aliases: &[],
+        args: "<id|latest>",
+        description: "Resume a saved session directly",
+        needs_arg: true,
+        takes_args: true,
+    },
+    SlashCommandSpec {
+        name: "status",
+        aliases: &[],
+        args: "",
+        description: "Provider, model, mode, usage, plan, and changes",
+        needs_arg: false,
+        takes_args: false,
+    },
+    SlashCommandSpec {
+        name: "diff",
+        aliases: &[],
+        args: "",
+        description: "List files changed in this session",
+        needs_arg: false,
+        takes_args: false,
+    },
+    SlashCommandSpec {
+        name: "export",
+        aliases: &[],
+        args: "[path]",
+        description: "Export this session as Markdown inside the workspace",
+        needs_arg: false,
+        takes_args: true,
+    },
+    SlashCommandSpec {
+        name: "rename",
+        aliases: &[],
+        args: "<title>",
+        description: "Rename the current session",
+        needs_arg: true,
+        takes_args: true,
+    },
+    SlashCommandSpec {
+        name: "init",
+        aliases: &[],
+        args: "",
+        description: "Ask Aster to analyse the repo and write AGENTS.md",
+        needs_arg: false,
+        takes_args: false,
+    },
+    SlashCommandSpec {
+        name: "retry",
+        aliases: &[],
+        args: "",
+        description: "Retry the last request or continue after a failure",
+        needs_arg: false,
+        takes_args: false,
+    },
+    SlashCommandSpec {
+        name: "reasoning",
+        aliases: &[],
+        args: "",
+        description: "Show or hide model reasoning",
+        needs_arg: false,
+        takes_args: false,
+    },
+    SlashCommandSpec {
+        name: "plan",
+        aliases: &[],
+        args: "",
+        description: "Switch to PLAN (read-only)",
+        needs_arg: false,
+        takes_args: false,
+    },
+    SlashCommandSpec {
+        name: "build",
+        aliases: &[],
+        args: "",
+        description: "Switch to BUILD (tools auto-approved, sandboxed)",
+        needs_arg: false,
+        takes_args: false,
+    },
+    SlashCommandSpec {
+        name: "provider",
+        aliases: &[],
+        args: "[deepseek|opencode] [go|payg]",
+        description: "Switch provider or OpenCode plan",
+        needs_arg: false,
+        takes_args: true,
+    },
+    SlashCommandSpec {
+        name: "connect",
+        aliases: &["auth", "login"],
+        args: "",
+        description: "Enter and store an API key (masked, mode 0600)",
+        needs_arg: false,
+        takes_args: false,
+    },
+    SlashCommandSpec {
+        name: "quit",
+        aliases: &["exit", "q"],
+        args: "",
+        description: "Exit Aster",
+        needs_arg: false,
+        takes_args: false,
+    },
+];
+
+/// Input guidance state while the user is typing a slash command.
+#[derive(Clone, Debug)]
+pub struct SlashPopup {
+    pub matches: Vec<&'static SlashCommandSpec>,
+    pub selected: usize,
+}
+
+/// Prompt used by `/init` to generate project instructions.
+pub const INIT_PROMPT: &str = "Analyse this repository and create (or update) AGENTS.md at the workspace root with concise, high-value guidance for future coding agents: build, test, and lint commands; project structure; coding conventions; and pitfalls. Read the key files first and never invent commands that do not exist. Keep it under 80 lines.";
 
 /// Application state for the terminal UI.
 pub struct App {
@@ -158,15 +368,20 @@ pub struct App {
     pub history_index: Option<usize>,
     pub should_quit: bool,
     pub spinner_tick: usize,
+    /// Effective context usage: max(local heuristic, last provider-reported prompt tokens).
     pub context_estimate: usize,
+    /// Local heuristic estimate for the next request (system + tools + messages).
+    pub context_local_estimate: usize,
     pub pending_submit: Option<String>,
+    pub command_selection: usize,
+    pub command_dismissed: bool,
 }
 
 impl App {
     /// Create the app from resolved configuration and an optional session to
     /// resume. If no session is supplied, a fresh one is created.
     pub fn new(config: Config, paths: Paths, workspace: PathBuf, session: Option<Session>) -> Self {
-        let theme = Theme::detect(config.truecolor);
+        let theme = Theme::for_config(config.truecolor, &config.theme);
         let workspace_label = one_line(&compact_workspace_label(&workspace));
         let mut app = Self {
             session: Session::new(
@@ -195,7 +410,10 @@ impl App {
             should_quit: false,
             spinner_tick: 0,
             context_estimate: 0,
+            context_local_estimate: 0,
             pending_submit: None,
+            command_selection: 0,
+            command_dismissed: false,
         };
         if let Some(session) = session {
             app.apply_session(session, false);
@@ -209,14 +427,95 @@ impl App {
         self.active.is_some()
     }
 
+    /// Context usage percentage (not clamped; can exceed 100 just before auto-compaction).
     pub fn context_percent(&self) -> usize {
         let budget = self.config.context_tokens.max(1) as usize;
-        ((self.context_estimate.min(budget) * 100) / budget).min(100)
+        (self.context_estimate.saturating_mul(100) / budget).min(999)
+    }
+
+    /// Local heuristic estimate for the next request: messages, summary, plan,
+    /// system prompt (including AGENTS.md), and tool schemas.
+    pub fn local_context_estimate(&self) -> usize {
+        let (system_tokens, tools_tokens) = if let Ok(workspace) = Workspace::new(&self.workspace) {
+            let instructions = load_project_instructions(&workspace);
+            let system = build_system_prompt(&workspace, self.config.mode, instructions.as_ref());
+            let tools = tool_specs(self.config.mode);
+            let tools_tokens =
+                serde_json::to_string(&tools).map_or(0, |text| text.chars().count().div_ceil(4));
+            (estimate_prompt_tokens(&system), tools_tokens)
+        } else {
+            (1_200, 1_500)
+        };
+        let messages = self.session.estimated_tokens();
+        system_tokens
+            .saturating_add(tools_tokens)
+            .saturating_add(messages)
+            .saturating_add(32)
     }
 
     pub fn update_context_estimate(&mut self) {
-        // System prompt and tool schemas add roughly 2k tokens.
-        self.context_estimate = self.session.estimated_tokens().saturating_add(2_000);
+        let local = self.local_context_estimate();
+        self.context_local_estimate = local;
+        self.context_estimate = local.max(self.session.last_prompt_tokens as usize);
+    }
+
+    pub fn reset_command_popup(&mut self) {
+        self.command_selection = 0;
+        self.command_dismissed = false;
+    }
+
+    /// Active slash-command guidance, if the input is a slash token.
+    pub fn slash_popup(&self) -> Option<SlashPopup> {
+        if self.command_dismissed
+            || self.overlay.is_some()
+            || self.pending_approval.is_some()
+            || self.active.is_some()
+        {
+            return None;
+        }
+        let text = self.input.text();
+        if !text.starts_with('/') || text.chars().any(char::is_whitespace) {
+            return None;
+        }
+        let query = text[1..].to_ascii_lowercase();
+        let matches: Vec<&'static SlashCommandSpec> = SLASH_COMMANDS
+            .iter()
+            .filter(|spec| {
+                spec.name.starts_with(&query)
+                    || spec.aliases.iter().any(|alias| alias.starts_with(&query))
+            })
+            .collect();
+        if matches.is_empty() {
+            return None;
+        }
+        let selected = self.command_selection.min(matches.len() - 1);
+        Some(SlashPopup { matches, selected })
+    }
+
+    fn accept_slash_popup(&mut self, popup: &SlashPopup, execute: bool) {
+        let Some(spec) = popup.matches.get(popup.selected).copied() else {
+            return;
+        };
+        self.reset_command_popup();
+        self.history_index = None;
+        if spec.needs_arg {
+            self.input.set_text(&format!("/{} ", spec.name));
+            return;
+        }
+        if !execute {
+            // Tab completes the command without running it.
+            if spec.takes_args {
+                self.input.set_text(&format!("/{} ", spec.name));
+            } else {
+                self.input.set_text(&format!("/{}", spec.name));
+                self.command_dismissed = true;
+            }
+            return;
+        }
+        let command = format!("/{}", spec.name);
+        self.input.clear();
+        self.push_history(&command);
+        self.handle_slash(&command);
     }
 
     pub fn toast(&mut self, level: ToastLevel, text: impl Into<String>) {
@@ -366,6 +665,7 @@ impl App {
         }
         if trimmed.starts_with('/') && !trimmed.contains('\n') {
             self.input.clear();
+            self.reset_command_popup();
             self.push_history(&trimmed);
             self.handle_slash(&trimmed);
             return;
@@ -389,6 +689,7 @@ impl App {
         }
         self.push_history(&trimmed);
         self.input.clear();
+        self.reset_command_popup();
         self.launch_chat(trimmed);
     }
 
@@ -457,19 +758,187 @@ impl App {
         }
     }
 
-    fn new_session(&mut self) {
-        self.session = Session::new(
+    fn new_session(&mut self, title: Option<&str>) {
+        let mut session = Session::new(
             &self.workspace,
             self.config.provider,
             self.config.opencode_plan,
             &self.config.model,
         );
+        if let Some(title) = title.map(one_line).filter(|text| !text.is_empty()) {
+            session.title = Some(truncate_chars(&title, 72));
+        }
+        self.session = session;
         self.blocks.clear();
         self.follow_bottom = true;
         self.scroll_from_bottom = 0;
         self.overlay = None;
+        self.pending_approval = None;
+        self.reset_command_popup();
         self.update_context_estimate();
-        self.toast(ToastLevel::Info, "Started a new session.");
+        match self.session.title.as_deref() {
+            Some(title) => self.toast(ToastLevel::Info, format!("Started a new session: {title}")),
+            None => self.toast(ToastLevel::Info, "Started a new session."),
+        }
+    }
+
+    /// Branch the current conversation into a new saved session.
+    fn fork_session(&mut self, title: Option<&str>) {
+        if self.active.is_some() {
+            self.toast(
+                ToastLevel::Warn,
+                "Agent is running — wait or press Esc to cancel.",
+            );
+            return;
+        }
+        if self.session.messages.is_empty() {
+            self.toast(
+                ToastLevel::Warn,
+                "Nothing to fork yet — send a message first.",
+            );
+            return;
+        }
+        let mut fork = self.session.fork(&self.workspace, title);
+        let store = SessionStore::new(&self.paths.sessions_dir);
+        match store.save(&mut fork) {
+            Ok(()) => {
+                let id = fork.id.clone();
+                self.apply_session(fork, false);
+                self.toast(ToastLevel::Info, format!("Forked into {id}"));
+            }
+            Err(error) => self.toast(
+                ToastLevel::Error,
+                format!("Could not fork session: {error}"),
+            ),
+        }
+    }
+
+    fn rename_session(&mut self, title: &str) {
+        let clean = truncate_chars(&one_line(title), 72);
+        if clean.is_empty() {
+            self.toast(ToastLevel::Warn, "Usage: /rename <new title>");
+            return;
+        }
+        self.session.title = Some(clean.clone());
+        self.session.touch();
+        let store = SessionStore::new(&self.paths.sessions_dir);
+        match store.save(&mut self.session) {
+            Ok(()) => self.toast(ToastLevel::Info, format!("Renamed session to: {clean}")),
+            Err(error) => self.toast(
+                ToastLevel::Error,
+                format!("Could not rename session: {error}"),
+            ),
+        }
+    }
+
+    fn export_session(&mut self, raw_path: &str) {
+        if self.session.messages.is_empty() {
+            self.toast(ToastLevel::Warn, "Nothing to export yet.");
+            return;
+        }
+        let workspace = match Workspace::new(&self.workspace) {
+            Ok(workspace) => workspace,
+            Err(error) => {
+                self.toast(ToastLevel::Error, error);
+                return;
+            }
+        };
+        let short_id: String = self
+            .session
+            .id
+            .trim_start_matches("ses_")
+            .chars()
+            .take(8)
+            .collect();
+        let raw = raw_path.trim();
+        let requested = if raw.is_empty() {
+            format!("aster-session-{short_id}.md")
+        } else {
+            raw.to_owned()
+        };
+        let target = match workspace.resolve_for_write(&requested) {
+            Ok(target) => target,
+            Err(error) => {
+                self.toast(ToastLevel::Error, format!("Export refused: {error}"));
+                return;
+            }
+        };
+        let markdown = session_to_markdown(&self.session);
+        match atomic_write(&target, markdown.as_bytes(), 0o644) {
+            Ok(()) => {
+                let rel = workspace.relative_display(&target);
+                self.toast(ToastLevel::Info, format!("Exported session to {rel}"));
+            }
+            Err(error) => self.toast(ToastLevel::Error, format!("Export failed: {error}")),
+        }
+    }
+
+    /// Toggle BUILD <-> PLAN (Tab). If the optional ASK mode is active, the
+    /// first Tab moves to PLAN and the next to BUILD.
+    pub fn toggle_mode(&mut self) {
+        if self.active.is_some() {
+            self.toast(
+                ToastLevel::Warn,
+                "Can't switch mode while Aster is running — press Esc to cancel first.",
+            );
+            return;
+        }
+        let next = if self.config.mode == Mode::Plan {
+            Mode::Build
+        } else {
+            Mode::Plan
+        };
+        self.set_mode(next);
+    }
+
+    pub fn set_mode(&mut self, mode: Mode) {
+        if self.config.mode == mode {
+            self.toast(
+                ToastLevel::Info,
+                format!("Mode: {} — {}", mode.label(), mode.description()),
+            );
+            return;
+        }
+        self.config.mode = mode;
+        self.persist_config();
+        self.update_context_estimate();
+        self.toast(
+            ToastLevel::Info,
+            format!("Mode: {} — {}", mode.label(), mode.description()),
+        );
+    }
+
+    fn set_theme(&mut self, query: &str) {
+        match theme::canonical_theme_id(query) {
+            Some(id) => {
+                self.config.theme = id.to_owned();
+                self.theme = Theme::for_config(self.config.truecolor, id);
+                self.persist_config();
+                self.update_context_estimate();
+                self.toast(
+                    ToastLevel::Info,
+                    format!("Theme: {}", self.theme.display_name),
+                );
+            }
+            None => {
+                let names: Vec<&str> = theme::THEMES.iter().map(|spec| spec.name).collect();
+                self.toast(
+                    ToastLevel::Error,
+                    format!("Unknown theme '{query}'. Try: {}", names.join(", ")),
+                );
+            }
+        }
+    }
+
+    fn open_theme_picker(&mut self) {
+        let selected = theme::THEMES
+            .iter()
+            .position(|spec| spec.id == self.config.theme)
+            .unwrap_or(0);
+        self.overlay = Some(Overlay::Themes {
+            selected,
+            original: self.config.theme.clone(),
+        });
     }
 
     fn persist_config(&mut self) {
@@ -883,6 +1352,7 @@ impl App {
             } else if !self.input.is_empty() {
                 self.input.clear();
                 self.history_index = None;
+                self.reset_command_popup();
             } else {
                 self.should_quit = true;
             }
@@ -906,6 +1376,46 @@ impl App {
             );
             return;
         }
+        // Slash-command guidance takes precedence over history and mode keys.
+        if let Some(popup) = self.slash_popup() {
+            match key.code {
+                KeyCode::Up => {
+                    self.command_selection = popup.selected.saturating_sub(1);
+                    return;
+                }
+                KeyCode::Down => {
+                    self.command_selection = (popup.selected + 1).min(popup.matches.len() - 1);
+                    return;
+                }
+                KeyCode::Tab => {
+                    self.accept_slash_popup(&popup, false);
+                    return;
+                }
+                KeyCode::Enter => {
+                    self.accept_slash_popup(&popup, true);
+                    return;
+                }
+                KeyCode::Esc => {
+                    self.command_dismissed = true;
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        // Tab switches BUILD <-> PLAN whenever the command popup is not active.
+        if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
+            if self.active.is_some() {
+                self.toast(
+                    ToastLevel::Warn,
+                    "Can't switch mode while Aster is running — press Esc to cancel first.",
+                );
+            } else {
+                self.toggle_mode();
+            }
+            return;
+        }
+
         match key.code {
             KeyCode::PageUp => {
                 let page = self.chat_view_height.saturating_sub(2).max(3);
@@ -963,6 +1473,7 @@ impl App {
             if !self.input.is_empty() {
                 self.input.clear();
                 self.history_index = None;
+                self.reset_command_popup();
             }
             return;
         }
@@ -998,11 +1509,12 @@ impl App {
             KeyCode::End => self.input.move_end(),
             KeyCode::Up => self.input.move_line_up(),
             KeyCode::Down => self.input.move_line_down(),
-            KeyCode::Tab => self.input.insert("  "),
             KeyCode::Char(ch) if !ctrl && !alt => self.input.insert(&ch.to_string()),
             _ => {}
         }
         self.history_index = None;
+        self.command_selection = 0;
+        self.command_dismissed = false;
     }
 
     /// Handle a bracketed paste.
@@ -1040,6 +1552,7 @@ impl App {
         }
         self.input.insert(text);
         self.history_index = None;
+        self.reset_command_popup();
     }
 
     fn handle_approval_key(&mut self, key: KeyEvent) {
@@ -1206,6 +1719,40 @@ impl App {
                     }
                 }
             }
+            Overlay::Themes {
+                mut selected,
+                original,
+            } => match key.code {
+                KeyCode::Esc => {
+                    self.theme = Theme::for_config(self.config.truecolor, &original);
+                }
+                KeyCode::Up => {
+                    selected = selected.saturating_sub(1);
+                    let id = theme::THEMES[selected].id;
+                    self.theme = Theme::for_config(self.config.truecolor, id);
+                    self.overlay = Some(Overlay::Themes { selected, original });
+                }
+                KeyCode::Down => {
+                    selected = (selected + 1).min(theme::THEMES.len() - 1);
+                    let id = theme::THEMES[selected].id;
+                    self.theme = Theme::for_config(self.config.truecolor, id);
+                    self.overlay = Some(Overlay::Themes { selected, original });
+                }
+                KeyCode::Enter => {
+                    let id = theme::THEMES[selected].id;
+                    self.config.theme = id.to_owned();
+                    self.theme = Theme::for_config(self.config.truecolor, id);
+                    self.persist_config();
+                    self.update_context_estimate();
+                    self.toast(
+                        ToastLevel::Info,
+                        format!("Theme: {}", self.theme.display_name),
+                    );
+                }
+                _ => {
+                    self.overlay = Some(Overlay::Themes { selected, original });
+                }
+            },
             Overlay::Sessions {
                 sessions,
                 mut selected,
@@ -1344,6 +1891,7 @@ impl App {
             Some((command, rest)) => (command.to_ascii_lowercase(), rest.trim()),
             None => (without.to_ascii_lowercase(), ""),
         };
+        self.reset_command_popup();
         match command.as_str() {
             "help" | "?" => self.overlay = Some(Overlay::Help),
             "model" | "models" => {
@@ -1351,6 +1899,13 @@ impl App {
                     self.open_model_picker();
                 } else {
                     self.set_model_direct(argument);
+                }
+            }
+            "theme" => {
+                if argument.is_empty() {
+                    self.open_theme_picker();
+                } else {
+                    self.set_theme(argument);
                 }
             }
             "provider" => {
@@ -1365,24 +1920,47 @@ impl App {
                     self.toast(
                         ToastLevel::Info,
                         format!(
-                            "Mode is {} — use /mode ask, /mode readonly, or /mode auto.",
-                            self.config.mode.label()
+                            "Mode: {} — {}. Use /mode build|plan|ask, or press Tab to toggle BUILD/PLAN.",
+                            self.config.mode.label(),
+                            self.config.mode.description()
                         ),
                     );
                 } else {
                     match Mode::parse(argument) {
-                        Ok(mode) => {
-                            self.config.mode = mode;
-                            self.persist_config();
-                            self.toast(ToastLevel::Info, format!("Mode: {}", mode.label()));
-                        }
+                        Ok(mode) => self.set_mode(mode),
                         Err(error) => self.toast(ToastLevel::Error, error.to_string()),
                     }
                 }
             }
+            "plan" => self.set_mode(Mode::Plan),
+            "build" => self.set_mode(Mode::Build),
             "compact" => self.start_compact(),
-            "new" | "clear" => self.new_session(),
-            "sessions" | "resume" => {
+            "context" => {
+                let body = self.context_markdown();
+                self.overlay = Some(Overlay::Info {
+                    title: "Context monitor".to_owned(),
+                    body,
+                    scroll: 0,
+                });
+            }
+            "new" | "clear" => {
+                let title = (!argument.is_empty()).then_some(argument);
+                self.new_session(title);
+            }
+            "fork" => {
+                let title = (!argument.is_empty()).then_some(argument);
+                self.fork_session(title);
+            }
+            "rename" => {
+                if argument.is_empty() {
+                    self.toast(ToastLevel::Warn, "Usage: /rename <new title>");
+                } else {
+                    self.rename_session(argument);
+                }
+            }
+            "export" => self.export_session(argument),
+            "sessions" => self.open_session_picker(),
+            "resume" => {
                 if argument.is_empty() {
                     self.open_session_picker();
                 } else {
@@ -1401,6 +1979,23 @@ impl App {
                         "Reasoning display hidden."
                     },
                 );
+            }
+            "init" => {
+                if self.config.mode == Mode::Plan {
+                    self.toast(
+                        ToastLevel::Warn,
+                        "Switch to BUILD (Tab) before /init so Aster can write AGENTS.md.",
+                    );
+                } else if self.active.is_some() {
+                    self.toast(
+                        ToastLevel::Warn,
+                        "Agent is running — wait or press Esc to cancel.",
+                    );
+                } else {
+                    self.input.set_text(INIT_PROMPT);
+                    self.history_index = None;
+                    self.start_turn();
+                }
             }
             "diff" => {
                 let body = diff_markdown(&self.session);
@@ -1431,11 +2026,188 @@ impl App {
             other => {
                 self.blocks.push(Block::Error {
                     text: format!(
-                        "Unknown command /{other}. Type /help to see available commands."
+                        "Unknown command /{other}. Type / for suggestions or /help for all commands."
                     ),
                 });
             }
         }
+    }
+
+    /// Markdown shown by `/context`: a transparent monitor of context usage.
+    pub fn context_markdown(&self) -> String {
+        let budget = self.config.context_tokens.max(1) as usize;
+        let used = self.context_estimate;
+        let local = self.context_local_estimate;
+        let actual = self.session.last_prompt_tokens as usize;
+        let percent = self.context_percent();
+        let remaining = budget.saturating_sub(used);
+        let threshold = budget.saturating_mul(3) / 4;
+        let bar = context_bar_text(percent, 26, false);
+        let workspace = Workspace::new(&self.workspace).ok();
+        let instructions = workspace.as_ref().and_then(load_project_instructions);
+        let (system_tokens, tools_tokens, instruction_tokens, tool_count) =
+            if let Some(ws) = &workspace {
+                let base = build_system_prompt(ws, self.config.mode, None);
+                let full = build_system_prompt(ws, self.config.mode, instructions.as_ref());
+                let base_tokens = estimate_prompt_tokens(&base);
+                let full_tokens = estimate_prompt_tokens(&full);
+                let tools = tool_specs(self.config.mode);
+                let count = tools.len();
+                let tools_tokens = serde_json::to_string(&tools)
+                    .map_or(0, |text| text.chars().count().div_ceil(4));
+                (
+                    base_tokens,
+                    tools_tokens,
+                    full_tokens.saturating_sub(base_tokens),
+                    count,
+                )
+            } else {
+                (1_200, 1_500, 0, 0)
+            };
+        let messages_tokens: usize = self
+            .session
+            .messages
+            .iter()
+            .map(crate::api::ChatMessage::estimated_tokens)
+            .sum();
+        let summary_tokens = self
+            .session
+            .summary
+            .as_ref()
+            .map_or(0, |text| text.chars().count().div_ceil(3) + 16);
+        let plan_tokens: usize = self
+            .session
+            .plan
+            .iter()
+            .map(|step| step.step.chars().count().div_ceil(3) + 4)
+            .sum();
+        let user_count = self.session.messages.iter().filter(|m| m.is_user()).count();
+        let assistant_count = self
+            .session
+            .messages
+            .iter()
+            .filter(|m| m.is_assistant())
+            .count();
+        let tool_results = self.session.messages.iter().filter(|m| m.is_tool()).count();
+
+        let mut out = String::from("# Context monitor\n\n");
+        out.push_str(&format!(
+            "`{bar}` **{percent}%** used\n\n- **Effective usage**: {} / {} tokens · {} free\n",
+            format_context_amount(used),
+            format_context_amount(budget),
+            format_context_amount(remaining)
+        ));
+        out.push_str(&format!(
+            "- **Provider-reported last reply**: {}\n",
+            if actual > 0 {
+                format!("{} prompt tokens", format_context_amount(actual))
+            } else {
+                "not available yet".to_owned()
+            }
+        ));
+        out.push_str(&format!(
+            "- **Local next-request estimate**: {} tokens\n",
+            format_context_amount(local)
+        ));
+        out.push_str(&format!(
+            "- **Effective source**: {}\n",
+            if actual > 0 {
+                "larger of provider usage and local heuristic"
+            } else {
+                "local heuristic until the first reply"
+            }
+        ));
+        out.push_str("\n## Local breakdown\n\n");
+        out.push_str(&format!(
+            "- System prompt (without project notes): ~{} tokens\n",
+            format_context_amount(system_tokens)
+        ));
+        out.push_str(&format!(
+            "- Project instructions: ~{} tokens ({})\n",
+            format_context_amount(instruction_tokens),
+            instructions
+                .as_ref()
+                .map_or("none — add AGENTS.md or run /init", |item| item
+                    .file_name
+                    .as_str())
+        ));
+        out.push_str(&format!(
+            "- Tool schemas: ~{} tokens ({tool_count} tools in {} mode)\n",
+            format_context_amount(tools_tokens),
+            self.config.mode.label()
+        ));
+        out.push_str(&format!(
+            "- Conversation: ~{} tokens ({user_count} user · {assistant_count} assistant · {tool_results} tool results)\n",
+            format_context_amount(messages_tokens)
+        ));
+        out.push_str(&format!(
+            "- Compacted summary: ~{} tokens{}\n",
+            format_context_amount(summary_tokens),
+            if self.session.summary.is_some() {
+                ""
+            } else {
+                " (none yet)"
+            }
+        ));
+        out.push_str(&format!(
+            "- Plan: ~{} tokens ({} steps)\n",
+            format_context_amount(plan_tokens),
+            self.session.plan.len()
+        ));
+        out.push_str("\n## Auto-compaction\n\n");
+        out.push_str(&format!(
+            "- Triggers at 75% of the budget = {} tokens; current usage is {percent}%.\n",
+            format_context_amount(threshold)
+        ));
+        out.push_str("- Older complete turns are summarised; recent turns stay verbatim. If summarising fails, old tool outputs are trimmed safely.\n");
+        out.push_str(&format!(
+            "- Budget: {} tokens. Change it with `aster config set context_tokens <n>` or edit config.toml. DeepSeek V4.1 models use a 1M-token context window by default.\n",
+            format_context_amount(budget)
+        ));
+        out.push_str("\n## Largest messages\n\n");
+        let mut ranked: Vec<(usize, usize)> = self
+            .session
+            .messages
+            .iter()
+            .enumerate()
+            .map(|(index, message)| (message.estimated_tokens(), index))
+            .collect();
+        ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        if ranked.is_empty() {
+            out.push_str("(no messages yet)\n");
+        } else {
+            for (tokens, index) in ranked.into_iter().take(5) {
+                let message = &self.session.messages[index];
+                let role = match message.role.as_str() {
+                    "user" => "user",
+                    "assistant" => "assistant",
+                    "tool" => "tool result",
+                    other => other,
+                };
+                let preview_source = message
+                    .content
+                    .as_deref()
+                    .filter(|text| !text.trim().is_empty())
+                    .or(message.reasoning_content.as_deref())
+                    .unwrap_or("");
+                let preview = if preview_source.is_empty() {
+                    message
+                        .tool_calls
+                        .first()
+                        .map(|call| format!("{} {}", call.name, call.arguments))
+                        .unwrap_or_default()
+                } else {
+                    preview_source.to_owned()
+                };
+                out.push_str(&format!(
+                    "- **{role} #{index}** · ~{} tokens · {}\n",
+                    format_context_amount(tokens),
+                    short_inline(&preview, 90)
+                ));
+            }
+        }
+        out.push_str("\nTip: `/compact` summarises earlier turns now; `/status` shows usage, cost, plan, and changed files.\n");
+        out
     }
 
     pub fn open_model_picker(&mut self) {
@@ -1574,21 +2346,35 @@ impl App {
             Err(error) => out.push_str(&format!("- **Endpoint** invalid: {error}\n")),
         }
         out.push_str(&format!(
-            "- **Mode** {} · **Thinking** {} · **Effort** {}\n",
+            "- **Mode** {} ({}) · **Thinking** {} · **Effort** {}\n",
             self.config.mode.label(),
+            self.config.mode.description(),
             self.config.thinking,
             self.config.effort
+        ));
+        out.push_str(&format!(
+            "- **Theme** {} (`{}`)\n",
+            self.theme.display_name, self.theme.id
         ));
         out.push_str(&format!(
             "- **Workspace** `{}`\n- **Session** `{}`\n",
             self.workspace.display(),
             self.session.id
         ));
+        if let Some(parent) = &self.session.parent_id {
+            out.push_str(&format!("- **Forked from** `{parent}`\n"));
+        }
         out.push_str(&format!(
-            "- **Context** ~{}k / {}k estimated tokens ({}%)\n",
-            self.context_estimate / 1000,
-            self.config.context_tokens / 1000,
-            self.context_percent()
+            "- **Context** {}% · {} / {} tokens (local estimate {}, last actual {}) — see `/context`\n",
+            self.context_percent(),
+            format_context_amount(self.context_estimate),
+            format_context_amount(self.config.context_tokens as usize),
+            format_context_amount(self.context_local_estimate),
+            if self.session.last_prompt_tokens > 0 {
+                format_context_amount(self.session.last_prompt_tokens as usize)
+            } else {
+                "n/a".to_owned()
+            }
         ));
         let usage = &self.session.usage;
         out.push_str(&format!(
@@ -1634,6 +2420,41 @@ impl App {
 // ---------------------------------------------------------------------------
 // Pure helpers (also used by the renderer and tests)
 // ---------------------------------------------------------------------------
+
+/// Draw a compact context-usage bar. Filled cells use ceiling rounding so any
+/// non-zero usage is visible.
+pub fn context_bar_text(percent: usize, width: usize, ascii: bool) -> String {
+    let width = width.max(1);
+    let clamped = percent.min(100);
+    let filled = if clamped == 0 {
+        0
+    } else {
+        ((clamped * width).div_ceil(100)).min(width)
+    };
+    let (full, empty) = if ascii { ('#', '-') } else { ('█', '░') };
+    let mut out = String::new();
+    for index in 0..width {
+        out.push(if index < filled { full } else { empty });
+    }
+    out
+}
+
+/// Compact token count for context meters, e.g. `1M`, `460k`, `12k`, `1.5k`.
+pub fn format_context_amount(tokens: usize) -> String {
+    if tokens >= 1_000_000 {
+        if tokens.is_multiple_of(1_000_000) {
+            format!("{}M", tokens / 1_000_000)
+        } else {
+            format!("{:.2}M", tokens as f64 / 1_000_000.0)
+        }
+    } else if tokens >= 10_000 {
+        format!("{:.0}k", tokens as f64 / 1_000.0)
+    } else if tokens >= 1_000 {
+        format!("{:.1}k", tokens as f64 / 1_000.0)
+    } else {
+        tokens.to_string()
+    }
+}
 
 pub fn compact_workspace_label(workspace: &Path) -> String {
     let text = workspace.to_string_lossy();
@@ -1793,25 +2614,32 @@ pub fn diff_markdown(session: &Session) -> String {
 pub fn help_markdown() -> &'static str {
     "# Aster help\n\n\
 ## Keys\n\
+- `Tab` toggle **BUILD** (auto tools) and **PLAN** (read-only) · in the slash popup, `Tab` completes the highlighted command\n\
+- `/` opens slash-command guidance · `↑`/`↓` select · `Enter` run the highlighted command · `Esc` dismiss\n\
 - `Enter` send · `Ctrl+J` or `Alt+Enter` newline · `Ctrl+C` clear input, cancel, or quit\n\
-- `Esc` cancel the running turn · `Esc` / `n` deny an approval · `y` allow once · `a` allow that tool for this turn\n\
+- `Esc` cancel the running turn · in legacy ASK mode: `y` allow once · `a` allow that tool for this turn · `n`/`Esc` deny\n\
 - `PgUp` / `PgDn` scroll the transcript · `Ctrl+Home` / `Ctrl+End` jump · `Ctrl+B` toggle the sidebar\n\
 - `↑` / `↓` browse input history for single-line input\n\
 - `Ctrl+U` delete to line start · `Ctrl+K` delete to line end · `Ctrl+W` delete previous word\n\n\
 ## Commands\n\
-- `/model [id]` pick a model from DeepSeek, OpenCode Go, or OpenCode pay-as-you-go; with an id, set it directly\n\
+- `/model [id]` pick a model (DeepSeek, OpenCode Go, OpenCode pay-as-you-go) or set an id\n\
 - `/provider <deepseek|opencode> [go|payg]` switch provider or OpenCode plan\n\
-- `/mode [ask|auto|readonly]` change the approval mode\n\
+- `/theme [name]` preview and switch built-in themes (One Atom Dark, One Light, GitHub, Catppuccin, Tokyo Night, Dracula, Nord, Gruvbox, Rosé Pine, Monokai)\n\
+- `/mode [build|plan|ask]` show or set the mode; `/plan` and `/build` switch directly\n\
+- `/context` monitor context usage, provider-reported tokens, local breakdown, and largest messages\n\
 - `/compact` summarise earlier turns to free context\n\
-- `/new` start a fresh session · `/sessions` resume a saved one\n\
+- `/new [title]` start a fresh session · `/fork [title]` branch this conversation into a new session\n\
+- `/rename <title>` rename this session · `/sessions` resume a saved session · `/resume <id|latest>`\n\
+- `/export [path]` export this session as Markdown inside the workspace\n\
+- `/init` ask Aster to analyse the project and write AGENTS.md (BUILD mode)\n\
+- `/status` session, mode, theme, usage, plan, and changes · `/diff` changed files\n\
 - `/retry` retry the last request · `/reasoning` show or hide reasoning\n\
-- `/status` session and usage details · `/diff` changed files\n\
-- `/connect` enter and store an API key (mode 0600)\n\
+- `/connect` enter and store an API key (masked, mode 0600)\n\
 - `/help` this page · `/quit` exit\n\n\
 ## Modes\n\
-- **ask** — reads run freely; file edits and shell commands ask for approval\n\
-- **readonly** — read-only planning; mutation tools are not offered\n\
-- **auto** — every tool is approved automatically; commands still stay inside the workspace boundary and the macOS Seatbelt sandbox\n\n\
+- **BUILD** (default) — every tool is approved automatically so Aster can edit files and run commands without interrupting you. Tools stay confined to the workspace, `.git` is off-limits, and shell commands run in the macOS Seatbelt sandbox.\n\
+- **PLAN** — read-only planning; mutation tools are neither offered nor executed.\n\
+- **ASK** (optional, `--ask` or `mode = \"ask\"`) — edits and shell commands ask for approval first.\n\n\
 ## Safety\n\
 - File tools are confined to the workspace; `.git` internals are off-limits and symlink escapes are blocked\n\
 - Shell commands lose secret environment variables, run in their own process group with a timeout, and are sandboxed on macOS\n\
@@ -1855,16 +2683,6 @@ pub fn active_status_text(app: &App) -> String {
 /// Approximate age label for tests and pickers.
 pub fn age_label(updated_at: u64) -> String {
     format_age(updated_at)
-}
-
-/// Display label for the selected model.
-pub fn active_model_label(config: &Config) -> String {
-    let name = display_name(config.provider, config.opencode_plan, &config.model);
-    if name == config.model {
-        config.model.clone()
-    } else {
-        format!("{name} ({})", config.model)
-    }
 }
 
 #[cfg(test)]
@@ -2011,7 +2829,7 @@ mod tests {
         assert!(app.overlay.is_none());
         app.input.set_text("/mode readonly");
         app.start_turn();
-        assert_eq!(app.config.mode, Mode::ReadOnly);
+        assert_eq!(app.config.mode, Mode::Plan);
         app.input.set_text("/unknown");
         app.start_turn();
         assert!(matches!(app.blocks.last(), Some(Block::Error { .. })));
@@ -2067,5 +2885,239 @@ mod tests {
         if let Some(previous) = previous {
             std::env::set_var("DEEPSEEK_API_KEY", previous);
         }
+    }
+    fn new_test_app() -> (tempfile::TempDir, App) {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::from_root(dir.path().join("home"));
+        let ws_dir = dir.path().join("ws");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let ws = std::fs::canonicalize(&ws_dir).unwrap();
+        let app = App::new(Config::default(), paths, ws, None);
+        (dir, app)
+    }
+
+    #[test]
+    fn slash_guidance_filters_completes_and_executes_commands() {
+        let (_dir, mut app) = new_test_app();
+        app.input.set_text("/");
+        let popup = app.slash_popup().unwrap();
+        assert!(popup.matches.len() >= 20);
+        assert_eq!(popup.selected, 0);
+
+        // Down selects the second command; Enter runs it (model picker).
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(app.overlay, Some(Overlay::Models { .. })));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.overlay.is_none());
+
+        // Filter by prefix and complete with Tab without executing.
+        app.input.set_text("/he");
+        let popup = app.slash_popup().unwrap();
+        assert_eq!(popup.matches.len(), 1);
+        assert_eq!(popup.matches[0].name, "help");
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.input.text(), "/help");
+        assert!(app.slash_popup().is_none());
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(app.overlay, Some(Overlay::Help)));
+
+        // Info commands run with a single Enter from the popup.
+        app.overlay = None;
+        app.input.set_text("/sta");
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        match &app.overlay {
+            Some(Overlay::Info { title, .. }) => assert_eq!(title, "Session status"),
+            other => panic!("expected status overlay, got {}", other.is_some()),
+        }
+        app.overlay = None;
+
+        // Esc dismisses the evidence-free popup first, then clears input.
+        app.input.set_text("/th");
+        assert!(app.slash_popup().is_some());
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.slash_popup().is_none());
+        assert_eq!(app.input.text(), "/th");
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.input.is_empty());
+
+        // Commands that need arguments are completed with a trailing space.
+        app.input.set_text("/ren");
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.input.text(), "/rename ");
+        assert!(app.overlay.is_none());
+        app.input.set_text("/rename My branch");
+        app.start_turn();
+        assert_eq!(app.session.title.as_deref(), Some("My branch"));
+    }
+
+    #[test]
+    fn tab_toggles_build_and_plan_and_persists_the_mode() {
+        let (_dir, mut app) = new_test_app();
+        assert_eq!(app.config.mode, Mode::Build);
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.config.mode, Mode::Plan);
+        let saved = std::fs::read_to_string(&app.paths.config_file).unwrap();
+        assert!(saved.contains("mode = \"plan\""), "{saved}");
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.config.mode, Mode::Build);
+
+        // Tab is ignored (with a warning) while a turn is running.
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (_tx, rx) = mpsc::channel();
+        app.active = Some(ActiveTurn {
+            rx,
+            cancel,
+            started: Instant::now(),
+            last_activity: Instant::now(),
+            step: 0,
+            kind: TurnKind::Chat,
+            cancelling: false,
+            worker: None,
+            notices: Vec::new(),
+            input_backup: None,
+        });
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.config.mode, Mode::Build);
+        app.active = None;
+    }
+
+    #[test]
+    fn theme_picker_previews_live_commits_on_enter_and_reverts_on_escape() {
+        let (_dir, mut app) = new_test_app();
+        assert_eq!(app.config.theme, "one-atom-dark");
+        assert_eq!(app.theme.id, "one-atom-dark");
+        app.input.set_text("/theme");
+        app.start_turn();
+        assert!(matches!(
+            app.overlay,
+            Some(Overlay::Themes { selected: 0, .. })
+        ));
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.theme.id, crate::theme::THEMES[1].id);
+        assert_eq!(
+            app.config.theme, "one-atom-dark",
+            "preview must not persist yet"
+        );
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.overlay.is_none());
+        assert_eq!(app.config.theme, crate::theme::THEMES[1].id);
+        assert_eq!(app.theme.id, crate::theme::THEMES[1].id);
+        let saved = std::fs::read_to_string(&app.paths.config_file).unwrap();
+        assert!(saved.contains(crate::theme::THEMES[1].id), "{saved}");
+
+        // Reopen, preview another theme, then cancel: previous theme restored.
+        app.input.set_text("/theme");
+        app.start_turn();
+        let before = app.theme.id;
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_ne!(app.theme.id, before);
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.overlay.is_none());
+        assert_eq!(app.theme.id, before);
+        assert_eq!(app.config.theme, before);
+
+        // Direct command accepts display names.
+        app.input.set_text("/theme Dracula");
+        app.start_turn();
+        assert_eq!(app.config.theme, "dracula");
+        app.input.set_text("/theme no-such-theme");
+        app.start_turn();
+        assert_eq!(app.config.theme, "dracula");
+        assert!(app.toast.as_ref().unwrap().text.contains("Unknown theme"));
+    }
+
+    #[test]
+    fn fork_rename_export_and_context_commands_work() {
+        use crate::api::ChatMessage;
+        let (_dir, mut app) = new_test_app();
+        app.session.add_user("explain the project");
+        app.session.add_assistant(ChatMessage::assistant(
+            Some("It is a small demo.".to_owned()),
+            Some("looking at files".to_owned()),
+            vec![],
+        ));
+        app.session.last_prompt_tokens = 500_000;
+        app.blocks = blocks_from_session(&app.session);
+        app.update_context_estimate();
+        assert_eq!(app.config.context_tokens, 1_000_000);
+        assert_eq!(app.context_percent(), 50);
+        assert_eq!(app.context_estimate, 500_000);
+        let original_id = app.session.id.clone();
+
+        app.input.set_text("/fork Branch B");
+        app.start_turn();
+        assert_ne!(app.session.id, original_id);
+        assert_eq!(app.session.parent_id.as_deref(), Some(original_id.as_str()));
+        assert_eq!(app.session.title.as_deref(), Some("Branch B"));
+        assert_eq!(app.session.messages.len(), 2);
+        assert_eq!(app.blocks.len(), 2);
+        assert_eq!(app.session.last_prompt_tokens, 0);
+        let store = SessionStore::new(&app.paths.sessions_dir);
+        assert_eq!(
+            store.load(&app.session.id).unwrap().title.as_deref(),
+            Some("Branch B")
+        );
+
+        app.input.set_text("/rename Renamed branch");
+        app.start_turn();
+        assert_eq!(
+            store.load(&app.session.id).unwrap().title.as_deref(),
+            Some("Renamed branch")
+        );
+
+        app.input.set_text("/export notes/session.md");
+        app.start_turn();
+        let exported = app.workspace.join("notes/session.md");
+        let text = std::fs::read_to_string(&exported).unwrap();
+        assert!(text.starts_with("# Renamed branch"));
+        assert!(text.contains("explain the project"));
+        assert!(text.contains("It is a small demo."));
+
+        app.session.last_prompt_tokens = 500_000;
+        app.update_context_estimate();
+        app.input.set_text("/context");
+        app.start_turn();
+        match &app.overlay {
+            Some(Overlay::Info { title, body, .. }) => {
+                assert_eq!(title, "Context monitor");
+                assert!(body.contains("Context monitor"));
+                assert!(body.contains("Provider-reported last reply"));
+                assert!(body.contains("500k"));
+                assert!(body.contains("Largest messages"));
+                assert!(body.contains("Auto-compaction"));
+                assert!(body.contains("DeepSeek"));
+            }
+            _ => panic!("expected context overlay"),
+        }
+        app.overlay = None;
+
+        // /plan and /build switch modes; /new clears the transcript.
+        app.input.set_text("/plan");
+        app.start_turn();
+        assert_eq!(app.config.mode, Mode::Plan);
+        app.input.set_text("/build");
+        app.start_turn();
+        assert_eq!(app.config.mode, Mode::Build);
+        app.input.set_text("/new Fresh start");
+        app.start_turn();
+        assert!(app.session.messages.is_empty());
+        assert!(app.blocks.is_empty());
+        assert_eq!(app.session.title.as_deref(), Some("Fresh start"));
+    }
+
+    #[test]
+    fn context_helpers_render_bars_and_amounts() {
+        assert_eq!(context_bar_text(0, 8, false), "░░░░░░░░");
+        assert_eq!(context_bar_text(100, 8, false), "████████");
+        assert_eq!(context_bar_text(50, 8, false), "████░░░░");
+        assert_eq!(context_bar_text(1, 8, false), "█░░░░░░░");
+        assert_eq!(context_bar_text(50, 4, true), "##--");
+        assert_eq!(format_context_amount(0), "0");
+        assert_eq!(format_context_amount(950), "950");
+        assert_eq!(format_context_amount(1_500), "1.5k");
+        assert_eq!(format_context_amount(12_000), "12k");
+        assert_eq!(format_context_amount(1_000_000), "1M");
+        assert_eq!(format_context_amount(1_050_000), "1.05M");
     }
 }

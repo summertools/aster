@@ -120,8 +120,8 @@ impl ToolKind {
     /// Whether the tool is offered in `mode`.
     pub const fn available_in(self, mode: Mode) -> bool {
         match mode {
-            Mode::ReadOnly => !self.is_mutating(),
-            Mode::Ask | Mode::Auto => true,
+            Mode::Plan => !self.is_mutating(),
+            Mode::Ask | Mode::Build => true,
         }
     }
 
@@ -1238,7 +1238,7 @@ mod tests {
     fn schemas_exclude_mutating_tools_in_readonly_mode() {
         let all = tool_specs(Mode::Ask);
         assert_eq!(all.len(), 8);
-        let readonly = tool_specs(Mode::ReadOnly);
+        let readonly = tool_specs(Mode::Plan);
         let names: Vec<String> = readonly
             .iter()
             .map(|spec| spec["function"]["name"].as_str().unwrap().to_owned())
