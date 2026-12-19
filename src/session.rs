@@ -1,0 +1,632 @@
+//! Persistent conversation sessions.
+//!
+//! Sessions live in `$XDG_STATE_HOME/aster/sessions/<id>.json` (or under
+//! `ASTER_HOME`) with mode `0600`. They never contain API keys. Session ids are
+//! validated before being used in file paths, files are read with a strict size
+//! bound, and malformed sessions are rejected rather than half-loaded.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use serde::{Deserialize, Serialize};
+
+use crate::api::{ChatMessage, Usage};
+use crate::error::{AsterError, Result};
+use crate::provider::{OpenCodePlan, ProviderKind};
+use crate::sanitize::{one_line, truncate_chars};
+use crate::tools::{FileChange, PlanStep};
+use crate::util::{atomic_write_private, ensure_private_dir, now_unix, random_hex, read_bounded};
+
+pub const SESSION_VERSION: u32 = 1;
+pub const MAX_SESSION_FILE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_SESSIONS_LISTED: usize = 500;
+
+/// Running usage totals for a session.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct UsageTotals {
+    #[serde(flatten)]
+    pub usage: Usage,
+    #[serde(default)]
+    pub requests: u64,
+}
+
+impl UsageTotals {
+    pub fn add(&mut self, usage: &Usage) {
+        self.usage.add(usage);
+        self.requests = self.requests.saturating_add(1);
+    }
+}
+
+/// A complete conversation, plan, and change ledger.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Session {
+    pub version: u32,
+    pub id: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    pub created_at: u64,
+    pub updated_at: u64,
+    pub workspace: String,
+    pub provider: ProviderKind,
+    pub opencode_plan: OpenCodePlan,
+    pub model: String,
+    #[serde(default)]
+    pub messages: Vec<ChatMessage>,
+    #[serde(default)]
+    pub plan: Vec<PlanStep>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub usage: UsageTotals,
+    #[serde(default)]
+    pub changes: Vec<FileChange>,
+}
+
+/// Lightweight metadata for session lists and pickers.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SessionSummary {
+    pub id: String,
+    pub title: String,
+    pub updated_at: u64,
+    pub created_at: u64,
+    pub provider: ProviderKind,
+    pub opencode_plan: OpenCodePlan,
+    pub model: String,
+    pub messages: usize,
+    pub cost_usd: Option<f64>,
+}
+
+impl Session {
+    pub fn new(workspace: &Path, provider: ProviderKind, plan: OpenCodePlan, model: &str) -> Self {
+        let now = now_unix();
+        Self {
+            version: SESSION_VERSION,
+            id: format!("ses_{}", random_hex(12)),
+            title: None,
+            created_at: now,
+            updated_at: now,
+            workspace: workspace.display().to_string(),
+            provider,
+            opencode_plan: plan,
+            model: model.to_owned(),
+            messages: Vec::new(),
+            plan: Vec::new(),
+            summary: None,
+            usage: UsageTotals::default(),
+            changes: Vec::new(),
+        }
+    }
+
+    pub fn touch(&mut self) {
+        self.updated_at = now_unix();
+    }
+
+    /// Append a user message and derive a title from the first one.
+    pub fn add_user(&mut self, text: &str) {
+        if self.title.is_none() {
+            self.title = Some(derive_title(text));
+        }
+        self.messages.push(ChatMessage::user(text));
+        self.touch();
+    }
+
+    pub fn add_assistant(&mut self, message: ChatMessage) {
+        self.messages.push(message);
+        self.touch();
+    }
+
+    /// Merge a change summary, accumulating line counts per path.
+    pub fn record_change(&mut self, change: &FileChange) {
+        if let Some(existing) = self
+            .changes
+            .iter_mut()
+            .find(|item| item.path == change.path)
+        {
+            existing.added = existing.added.saturating_add(change.added);
+            existing.removed = existing.removed.saturating_add(change.removed);
+            if !(existing.kind == "created" && change.kind == "created") {
+                existing.kind = "edited".to_owned();
+            }
+        } else {
+            self.changes.push(change.clone());
+        }
+    }
+
+    /// Approximate token footprint including the optional compaction summary.
+    pub fn estimated_tokens(&self) -> usize {
+        let messages: usize = self
+            .messages
+            .iter()
+            .map(ChatMessage::estimated_tokens)
+            .sum();
+        let summary = self
+            .summary
+            .as_ref()
+            .map_or(0, |text| text.chars().count().div_ceil(3) + 16);
+        let plan: usize = self
+            .plan
+            .iter()
+            .map(|step| step.step.chars().count().div_ceil(3) + 4)
+            .sum();
+        messages.saturating_add(summary).saturating_add(plan)
+    }
+
+    /// Text of the final assistant response, if the last assistant message is
+    /// a final answer (no pending tool calls).
+    pub fn final_assistant_text(&self) -> Option<String> {
+        self.messages.iter().rev().find_map(|message| {
+            if message.is_assistant() {
+                if message.tool_calls.is_empty() {
+                    return message
+                        .content
+                        .clone()
+                        .filter(|text| !text.trim().is_empty());
+                }
+                return None;
+            }
+            if message.is_user() {
+                return None;
+            }
+            None
+        })
+    }
+
+    pub fn summary_meta(&self) -> SessionSummary {
+        SessionSummary {
+            id: self.id.clone(),
+            title: self
+                .title
+                .clone()
+                .unwrap_or_else(|| "Untitled session".to_owned()),
+            updated_at: self.updated_at,
+            created_at: self.created_at,
+            provider: self.provider,
+            opencode_plan: self.opencode_plan,
+            model: self.model.clone(),
+            messages: self.messages.len(),
+            cost_usd: self.usage.usage.cost_usd,
+        }
+    }
+
+    /// Validate structural invariants after deserialisation.
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        if !is_valid_session_id(&self.id) {
+            return Err("invalid session id".to_owned());
+        }
+        if self.version == 0 || self.version > SESSION_VERSION {
+            return Err(format!("unsupported session version {}", self.version));
+        }
+        if self.model.is_empty() || self.model.len() > 200 {
+            return Err("invalid model id in session".to_owned());
+        }
+        if self.messages.len() > 20_000 {
+            return Err("session has too many messages".to_owned());
+        }
+        if self.plan.len() > 100 {
+            return Err("session plan is too long".to_owned());
+        }
+        if let Some(summary) = &self.summary {
+            if summary.len() > 64 * 1024 {
+                return Err("session summary is too long".to_owned());
+            }
+        }
+        for (index, message) in self.messages.iter().enumerate() {
+            match message.role.as_str() {
+                "user" => {
+                    if message.content.is_none() {
+                        return Err(format!("user message {index} has no content"));
+                    }
+                }
+                "assistant" => {
+                    for call in &message.tool_calls {
+                        if call.id.is_empty() || call.name.is_empty() {
+                            return Err(format!(
+                                "assistant message {index} has an invalid tool call"
+                            ));
+                        }
+                    }
+                }
+                "tool" => {
+                    if message.tool_call_id.as_deref().unwrap_or("").is_empty() {
+                        return Err(format!("tool message {index} has no tool_call_id"));
+                    }
+                }
+                other => {
+                    return Err(format!("message {index} has unsupported role '{other}'"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Derive a short single-line session title from the first user message.
+pub fn derive_title(text: &str) -> String {
+    let clean = one_line(text);
+    if clean.is_empty() {
+        "Untitled session".to_owned()
+    } else {
+        truncate_chars(&clean, 72)
+    }
+}
+
+/// Session ids are safe file names: `ses_` plus ASCII alphanumerics, `_`, `-`.
+pub fn is_valid_session_id(id: &str) -> bool {
+    let Some(rest) = id.strip_prefix("ses_") else {
+        return false;
+    };
+    (4..=80).contains(&rest.len())
+        && rest
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+}
+
+/// Read/write access to the sessions directory.
+#[derive(Clone, Debug)]
+pub struct SessionStore {
+    dir: PathBuf,
+}
+
+impl SessionStore {
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        Self { dir: dir.into() }
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn path_for(&self, id: &str) -> Result<PathBuf> {
+        if !is_valid_session_id(id) {
+            return Err(AsterError::msg(format!(
+                "invalid session id '{id}' (expected ses_<alphanumeric>)"
+            )));
+        }
+        Ok(self.dir.join(format!("{id}.json")))
+    }
+
+    /// Atomically persist a session with private permissions.
+    pub fn save(&self, session: &mut Session) -> Result<()> {
+        session.touch();
+        session.validate().map_err(|error| {
+            AsterError::msg(format!("refusing to save invalid session: {error}"))
+        })?;
+        ensure_private_dir(&self.dir)?;
+        let bytes = serde_json::to_vec_pretty(session)
+            .map_err(|error| AsterError::msg(format!("cannot serialise session: {error}")))?;
+        if bytes.len() as u64 > MAX_SESSION_FILE_BYTES {
+            return Err(AsterError::msg(
+                "session is too large to save (start a new session or compact it)",
+            ));
+        }
+        let path = self.path_for(&session.id)?;
+        atomic_write_private(&path, &bytes)?;
+        Ok(())
+    }
+
+    /// Load and validate one session by id.
+    pub fn load(&self, id: &str) -> Result<Session> {
+        let path = self.path_for(id)?;
+        self.load_from_path(&path)
+    }
+
+    fn load_from_path(&self, path: &Path) -> Result<Session> {
+        let Some(bytes) = read_bounded(path, MAX_SESSION_FILE_BYTES).map_err(|error| {
+            AsterError::msg(format!("cannot read session '{}': {error}", path.display()))
+        })?
+        else {
+            return Err(AsterError::msg(format!(
+                "session not found: {}",
+                path.file_stem().map_or_else(
+                    || path.display().to_string(),
+                    |stem| stem.to_string_lossy().into_owned()
+                )
+            )));
+        };
+        let session: Session = serde_json::from_slice(&bytes).map_err(|error| {
+            AsterError::msg(format!(
+                "cannot parse session '{}': {error}",
+                path.display()
+            ))
+        })?;
+        session.validate().map_err(|error| {
+            AsterError::msg(format!("invalid session '{}': {error}", path.display()))
+        })?;
+        Ok(session)
+    }
+
+    /// Load `latest` or an explicit session id.
+    pub fn resolve(&self, spec: &str) -> Result<Session> {
+        if spec.eq_ignore_ascii_case("latest") {
+            self.load_latest().and_then(|session| {
+                session.ok_or_else(|| {
+                    AsterError::msg("no saved sessions yet; start one with `aster chat`")
+                })
+            })
+        } else {
+            self.load(spec)
+        }
+    }
+
+    /// Load the most recently updated session that contains messages.
+    pub fn load_latest(&self) -> Result<Option<Session>> {
+        let summaries = self.list()?;
+        for summary in summaries {
+            if summary.messages == 0 {
+                continue;
+            }
+            if let Ok(session) = self.load(&summary.id) {
+                return Ok(Some(session));
+            }
+        }
+        Ok(None)
+    }
+
+    /// List sessions, newest first. Corrupt files are skipped.
+    pub fn list(&self) -> Result<Vec<SessionSummary>> {
+        let entries = match fs::read_dir(&self.dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => {
+                return Err(AsterError::msg(format!(
+                    "cannot read sessions directory '{}': {error}",
+                    self.dir.display()
+                )));
+            }
+        };
+        let mut summaries = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+                continue;
+            };
+            if !is_valid_session_id(stem) {
+                continue;
+            }
+            let Ok(Some(bytes)) = read_bounded(&path, MAX_SESSION_FILE_BYTES) else {
+                continue;
+            };
+            let Ok(session) = serde_json::from_slice::<Session>(&bytes) else {
+                continue;
+            };
+            if session.validate().is_err() || session.messages.is_empty() {
+                continue;
+            }
+            summaries.push(session.summary_meta());
+        }
+        summaries.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        summaries.truncate(MAX_SESSIONS_LISTED);
+        Ok(summaries)
+    }
+
+    /// Delete a session file. Returns the removed path.
+    pub fn delete(&self, id: &str) -> Result<PathBuf> {
+        let path = self.path_for(id)?;
+        if !path.exists() {
+            return Err(AsterError::msg(format!("session not found: {id}")));
+        }
+        fs::remove_file(&path)?;
+        Ok(path)
+    }
+}
+
+/// Human-friendly relative time for session lists.
+pub fn format_age(updated_at: u64) -> String {
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let age = now.saturating_sub(updated_at);
+    if age < 60 {
+        "just now".to_owned()
+    } else if age < 3600 {
+        format!("{}m ago", age / 60)
+    } else if age < 86_400 {
+        format!("{}h ago", age / 3600)
+    } else {
+        format!("{}d ago", age / 86_400)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::ToolCall;
+
+    #[test]
+    fn session_roundtrip_and_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let mut session = Session::new(
+            Path::new("/tmp/project"),
+            ProviderKind::DeepSeek,
+            OpenCodePlan::Go,
+            "deepseek-flash",
+        );
+        assert!(session.id.starts_with("ses_"));
+        session.add_user("fix the bug\nplease");
+        assert_eq!(session.title.as_deref(), Some("fix the bug please"));
+        session.add_assistant(ChatMessage::assistant(
+            Some("done".to_owned()),
+            Some("thinking".to_owned()),
+            vec![ToolCall {
+                id: "c1".to_owned(),
+                name: "read_file".to_owned(),
+                arguments: "{}".to_owned(),
+            }],
+        ));
+        session.usage.add(&Usage {
+            input_tokens: 10,
+            output_tokens: 5,
+            total_tokens: 15,
+            cost_usd: Some(0.01),
+            ..Usage::default()
+        });
+        session.record_change(&FileChange {
+            path: "a.rs".to_owned(),
+            added: 3,
+            removed: 1,
+            kind: "edited".to_owned(),
+        });
+        store.save(&mut session).unwrap();
+        let loaded = store.load(&session.id).unwrap();
+        assert_eq!(loaded.messages.len(), 2);
+        assert_eq!(
+            loaded.messages[1].reasoning_content.as_deref(),
+            Some("thinking")
+        );
+        assert_eq!(loaded.usage.requests, 1);
+        assert_eq!(loaded.changes[0].added, 3);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let path = store.path_for(&session.id).unwrap();
+            assert_eq!(
+                fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        let list = store.list().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, session.id);
+        let latest = store.load_latest().unwrap().unwrap();
+        assert_eq!(latest.id, session.id);
+    }
+
+    #[test]
+    fn invalid_ids_are_rejected_before_touching_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path());
+        for bad in [
+            "../escape",
+            "ses_../../x",
+            "ses_",
+            "ses_ab",
+            "other_12345",
+            "ses_ab/cd",
+            "ses_abc def",
+        ] {
+            assert!(store.path_for(bad).is_err(), "should reject {bad}");
+            assert!(store.load(bad).is_err());
+        }
+        assert!(is_valid_session_id("ses_0123456789abcdef"));
+        assert!(is_valid_session_id("ses_ab-cd_1234"));
+    }
+
+    #[test]
+    fn resolve_latest_and_explicit() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path());
+        assert!(store.load_latest().unwrap().is_none());
+        assert!(store.resolve("latest").is_err());
+        let mut first = Session::new(
+            Path::new("/tmp/a"),
+            ProviderKind::OpenCode,
+            OpenCodePlan::Go,
+            "glm-5.3",
+        );
+        first.add_user("first");
+        first.updated_at = 100;
+        store.save(&mut first).unwrap();
+        let mut second = Session::new(
+            Path::new("/tmp/b"),
+            ProviderKind::DeepSeek,
+            OpenCodePlan::Go,
+            "deepseek-flash",
+        );
+        second.add_user("second");
+        second.updated_at = 200;
+        store.save(&mut second).unwrap();
+        let latest = store.resolve("latest").unwrap();
+        // save() refreshes updated_at to now, so ordering is by save time.
+        assert!(is_valid_session_id(&latest.id));
+        let explicit = store.resolve(&first.id).unwrap();
+        assert_eq!(explicit.title.as_deref(), Some("first"));
+        store.delete(&first.id).unwrap();
+        assert!(store.load(&first.id).is_err());
+    }
+
+    #[test]
+    fn corrupt_and_oversized_files_are_rejected_or_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path());
+        fs::create_dir_all(store.dir()).unwrap();
+        fs::write(store.dir().join("ses_corrupt12345.json"), "{not json").unwrap();
+        fs::write(store.dir().join("ses_wrongrole12345.json"), r#"{"version":1,"id":"ses_wrongrole12345","title":null,"created_at":1,"updated_at":1,"workspace":"/tmp","provider":"deepseek","opencode_plan":"go","model":"deepseek-flash","messages":[{"role":"system","content":"evil"}]}"#).unwrap();
+        assert!(store.list().unwrap().is_empty());
+        assert!(store.load("ses_corrupt12345").is_err());
+        assert!(store.load("ses_wrongrole12345").is_err());
+    }
+
+    #[test]
+    fn usage_totals_and_changes_merge() {
+        let mut session = Session::new(
+            Path::new("/tmp/a"),
+            ProviderKind::DeepSeek,
+            OpenCodePlan::Go,
+            "deepseek-flash",
+        );
+        session.record_change(&FileChange {
+            path: "a.rs".to_owned(),
+            added: 2,
+            removed: 0,
+            kind: "created".to_owned(),
+        });
+        session.record_change(&FileChange {
+            path: "a.rs".to_owned(),
+            added: 4,
+            removed: 1,
+            kind: "edited".to_owned(),
+        });
+        assert_eq!(session.changes.len(), 1);
+        assert_eq!(session.changes[0].added, 6);
+        assert_eq!(session.changes[0].kind, "edited");
+        session.usage.add(&Usage {
+            total_tokens: 5,
+            ..Usage::default()
+        });
+        session.usage.add(&Usage {
+            total_tokens: 7,
+            ..Usage::default()
+        });
+        assert_eq!(session.usage.requests, 2);
+        assert_eq!(session.usage.usage.total_tokens, 12);
+    }
+
+    #[test]
+    fn final_assistant_text_only_returns_final_answer() {
+        let mut session = Session::new(
+            Path::new("/tmp/a"),
+            ProviderKind::DeepSeek,
+            OpenCodePlan::Go,
+            "deepseek-flash",
+        );
+        session.add_user("hi");
+        assert!(session.final_assistant_text().is_none());
+        session.add_assistant(ChatMessage::assistant(
+            Some("working".to_owned()),
+            None,
+            vec![ToolCall {
+                id: "c".to_owned(),
+                name: "list_dir".to_owned(),
+                arguments: "{}".to_owned(),
+            }],
+        ));
+        assert!(session.final_assistant_text().is_none());
+        session.messages.push(ChatMessage::tool("c", "ok"));
+        session.add_assistant(ChatMessage::assistant(
+            Some("final".to_owned()),
+            None,
+            vec![],
+        ));
+        assert_eq!(session.final_assistant_text().as_deref(), Some("final"));
+    }
+}

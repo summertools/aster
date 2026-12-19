@@ -1,0 +1,5 @@
+# Build the Intel macOS binary so it loads on macOS 10.15 Catalina and later.
+# C dependencies (ring) also honour MACOSX_DEPLOYMENT_TARGET=10.15, which is
+# set by scripts/build-release.sh and the release workflow.
+[target.x86_64-apple-darwin]
+rustflags = ["-C", "link-arg=-mmacosx-version-min=10.15"]
