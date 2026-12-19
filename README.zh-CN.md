@@ -12,12 +12,13 @@
 - **OpenCode Console 网关** — OpenCode **Go** 订阅与 **按量付费（pay-as-you-go）**
 
 它提供完整的 `ratatui` 终端界面：流式 Markdown、文件读写与精确编辑、代码搜索、
-带 macOS Seatbelt 沙箱的 Shell 命令、可见任务计划、精确的 1M 上下文监控与约 950k
-触发的无缝自动压缩、顶部多会话标签页、鼠标交互、可恢复与可分叉（fork）的私有会话。
-默认 **BUILD** 模式无需权限询问即可自主执行，**PLAN** 模式只读规划，**Tab** 一键
-切换。鼠标滚轮浏览历史，点击可折叠/展开思考与工具详情、切换模式、打开侧边栏浮层、
-切换标签与选择器。所有模型、文件与命令输出中的终端转义序列和双向控制字符都会被
-清理，不会破坏你的终端。
+带 macOS Seatbelt 沙箱的 Shell 命令、可见任务计划、精确的上下文监控与无缝自动压缩、
+**normal / economy / quality 三档 Token 配置**、按模型能力显示与配置的思考强度、
+OpenCode 限时免费模型列表及思考强度说明、顶部多会话标签页、鼠标交互、可恢复与
+可分叉（fork）的私有会话。默认 **BUILD** 模式无需权限询问即可自主执行，**PLAN**
+模式只读规划，**Tab** 一键切换。鼠标滚轮浏览历史，点击可折叠/展开思考与工具详情、
+切换模式、打开侧边栏浮层、切换标签与选择器。所有模型、文件与命令输出中的终端转义
+序列和双向控制字符都会被清理，不会破坏你的终端。
 
 ```text
  1 New session ×  2 Refactor auth ×                                              + New
@@ -60,8 +61,9 @@ Aster 参考 [summertools](https://github.com/orgs/summertools/repositories) 的
 - **单个 Rust 原生二进制**：最低 macOS 10.15 部署目标，内置 rustls（不依赖
   OpenSSL / Node / Bun / Python），所有主题自动转换到 Terminal.app 可用的 256 色。
 - **完整 Agent，而非聊天壳**：流式工具调用循环、文件工具、代码搜索、任务计划、
-  BUILD/PLAN 模式、精确的 1M 上下文监控与 950k 无缝自动压缩、会话标签页、鼠标交互、
-  持久化/可 fork 会话、内置主题、可脚本化的一次性执行模式。
+  BUILD/PLAN 模式、省/高质量 Token 配置、按模型能力解析的思考强度、精确上下文监控与
+  无缝自动压缩、OpenCode 免费模型清单、会话标签页、鼠标交互、持久化/可 fork 会话、
+  内置主题、可脚本化的一次性执行模式。
 - **默认防御式设计**：工作区路径隔离、符号链接逃逸拦截、`.git` 保护、macOS
   Seatbelt 命令沙箱、环境变量密钥清理、强制 HTTPS、禁止重定向、API Key 脱敏与
   终端转义序列清理。
@@ -72,7 +74,7 @@ Aster 参考 [summertools](https://github.com/orgs/summertools/repositories) 的
   - 内置 `deepseek-flash` 与 `deepseek-v4-pro`，预设与默认上下文预算均为 **1M
     Token**。
   - 支持 `thinking` 开关与 `reasoning_effort`（`low` / `high` / `max`，`medium`
-    与 `xhigh` 自动映射为 `high`）。
+    与 `xhigh` 自动映射为 `high`）；`/think` 会显示并校验当前模型支持的档位。
   - **完整回传 `reasoning_content`**：带工具调用时，所有历史 assistant 消息都会
     回传推理内容（包括没有推理内容的空字符串），满足 DeepSeek 思考模式 + 工具
     调用的强约束，恢复会话后同样有效。
@@ -113,26 +115,67 @@ Aster 参考 [summertools](https://github.com/orgs/summertools/repositories) 的
     点击侧边栏区块标题打开上下文/改动/状态浮层；点击标签、`×`、`+ New`、滚动箭头、
     选择器行、斜杠命令与审批按钮。
   - macOS Terminal 中开启鼠标追踪时，按住 **Option** 拖动即可选择文本。
-- **精确的 1M 上下文监控与无缝自动压缩**
-  - 以真实模型上下文窗口为分母（DeepSeek 与 OpenCode 预设为 1,000,000 Token，
-    自定义 id 同样回退为 1M），默认 `context_tokens = 0` 表示自动。v0.1 旧配置中的
-    `context_tokens = 96000` 会自动迁移为 `0`。
-  - 自动模式在约 **950k** Token 触发自动压缩（预留 50k 余量）；显式设置
-    `context_tokens` 时按该预算的 95% 触发，但界面分母仍显示真实 1M 窗口。
-  - 有效占用 = 最近一次回复的 Provider 上报 prompt 基线 + 之后新增消息的估算
-    Token（首次回复前使用本地启发式估算），工具步骤与新消息之后依然准确。
-  - 顶栏进度条、侧边栏 CONTEXT 与 `/context` 浮层显示有效占用、测量基线、分项
-    拆解、触发阈值与最大的 5 条消息。压缩会摘要较早轮次并在**同一回合继续当前请求**；
-    若摘要失败或仍超限，则自动裁剪旧工具输出与旧轮次后继续。
+- **Token 配置：normal / economy / quality**
+  - **`normal`（默认）**：完全保持现有行为（配置的思考/effort、完整模型窗口、配置的
+    工具输出上限与步数上限），且**不显示任何配置徽标**。
+  - **`economy`（省 Token，可接受较低效果）**：自动思考变为 `off` 或模型支持的最低档；
+    自动压缩预算减半（1M 窗口为 500k、450k 触发）；工具输出上限收紧到 12k 字符；每回合
+    步数减半（最多 16）。输入框标题显示 **`SAVE TOKENS`** 徽标。
+  - **`quality`（高效果，可接受更多 Token）**：自动思考变为模型支持的最高档；保留完整
+    模型上下文预算；工具输出至少 48k 字符；每回合步数翻倍（最多 100）。输入框标题显示
+    **`HIGH QUALITY`** 徽标。
+  - 通过 `/profile [normal|economy|quality]`（别名 `/tokens`、`/spend`）、
+    `config.toml` 中 `profile = "..."`、`aster config set profile ...`、或
+    `aster chat`/`run --profile ...` 配置。显式 `/think` 设置优先于配置的自动思考档位，
+    其它限制仍按当前配置生效。Token 配置不会放宽任何安全边界。
+- **思考强度显示与配置**
+  - 输入框标题始终显示实际生效的思考强度（`think auto`、`think low`、`think max`、
+    `think off` 等），`/status`、`/context`、`/profile` 与模型选择器同时显示当前配置、
+    实际档位与模型支持的档位。
+  - 无参数 `/think` 打开说明浮层（显示模型默认档与支持档位）；`/think <level>` 仅在
+    当前模型支持时接受 `auto`、`off`、`minimal`、`low`、`medium`、`high`、`xhigh`、
+    `max`，否则报错并列出支持档位。别名：`/thinking`、`/effort`。
+  - DeepSeek 支持 `auto/off/low/high/max`，兼容别名按官方规则规范化映射
+    （`minimal`/`low` → `low`，`medium`/`high`/`xhigh` → `high`，`max` → `max`）。
+  - OpenCode 使用模型目录的能力元数据：`auto` 不发送 `reasoning_effort`；`off` 仅在
+    模型支持 toggle 或显式 `none` 档时发送 `"none"`；显式档位仅在模型支持时发送，
+    切换模型后不支持的设置会映射到最近的支持档位（相同距离偏向更低档位），固定推理
+    模型不会收到非法 effort 参数。
+  - 配置持久化为 `thinking` / `effort`，同时支持 `--thinking`、`--effort` 与
+    `aster config set thinking|effort ...`。
+- **OpenCode 免费模型（含思考强度与注意事项）**
+  - 内置 2026-12-19 公开目录快照：10 个限时免费聊天模型，以及仅支持决策 API 的
+    Jev 1.13 Free；每个模型都列出上下文窗口、支持的思考强度与隐私提示。可在 `/free`、
+    模型选择器的 **OpenCode Free** 分组、`aster models`/`aster models --refresh` 中查看。
+  - 通过 `/model` 选择免费模型时会自动切换到按量付费端点（免费模型列在该目录下），并
+    提示限时活动与数据策略。**访问限制：** OpenCode 文档说明免费聊天模型仅限官方
+    OpenCode 客户端使用，其它客户端（包括 Aster）通常即使带 API Key 也会收到 HTTP
+    403/429；Aster 会给出明确错误提示，不会静默降级或绕过限制。部分免费活动会记录或
+    使用请求改进模型，请勿发送机密数据。
+- **精确的上下文监控与无缝自动压缩**
+  - 以每个模型的真实上下文窗口为分母：DeepSeek 与多数付费 OpenCode 预设为 1M，
+    Kimi 预设为 1,048,576，`qwen3.8-max` 为 262,144，`minimax-m3` 为 512,000，
+    `mistral-large-4` 为 524,288，免费模型为 200k–4.19M，自定义 id 回退 1M。
+    `context_tokens = 0` 表示自动；v0.1 旧配置中的 `context_tokens = 96000` 自动迁移。
+  - 自动压缩在 1M 及以上预算保留 50k 余量（1M 即 950k 触发），更小窗口保留 10% 余量
+    （如 200k 模型为 180k 触发）。economy 先减半预算（1M 为 500k/450k，200k 为
+    100k/90k）。显式 `context_tokens` 按有效预算的 95% 触发；界面分母始终为真实窗口。
+  - 有效占用 = Provider 上报基线 + 之后新增消息估算（首次回复前用本地启发式估算）。
+  - 顶栏、侧边栏 CONTEXT 与 `/context` 显示有效占用、测量基线、分项拆解、Token 配置、
+    实际思考强度、触发阈值与最大的 5 条消息。压缩后在同一回合继续当前请求；失败或仍
+    超限时自动裁剪旧工具输出与旧轮次后继续。
 - **更完整的 Agent 与会话命令**
   - `/new [title]`、`/fork [title]`、`/tab [n|next|prev]`、`/close`、
     `/rename <title>`、`/sessions`、`/resume <id|latest>`、`/export [path]`、
-    `/init`、`/compact`、`/context`、`/retry`、`/status`、`/diff` 等。
+    `/init`、`/compact`、`/context`、`/profile`、`/think`、`/free`、`/retry`、
+    `/status`、`/diff` 等。
   - CLI 提供 `aster sessions fork <id|latest> [--title TITLE]`。
 - **优雅的终端界面**
   - 顶部会话标签栏、流式 Markdown、可折叠的思考与工具详情、工具调用卡片、按模式
-    着色的输入框标题与边框、可点击的审批按钮、会话侧边栏、模型选择器、主题实时预览、
-    会话恢复选择器、掩码 API Key 引导。
+    着色的输入框标题与边框（标题始终显示实际思考强度，仅非 normal 配置显示
+    `SAVE TOKENS`/`HIGH QUALITY` 徽标）、可点击的审批按钮、会话侧边栏、带思考档位
+    说明的模型选择器、`/think` 与 `/free` 浮层、主题实时预览、会话恢复选择器、掩码
+    API Key 引导。
 - **八种工具**：`read_file`、`write_file`、`edit_file`、`list_dir`、
   `find_files`、`search_text`、`run_command`、`update_plan`。
 - **可靠性**：兼容分片 SSE、缺少 `[DONE]` 的网关与 JSON 回退；仅在产生输出前对
@@ -163,8 +206,8 @@ Terminal 中按住 **Option** 拖动可选择文本。
 仓库的 [`dist/`](dist) 目录已包含可直接使用的归档与校验文件：
 
 ```text
-dist/aster-v0.3.0-macos-x86_64.tar.gz     macOS 10.15+ · Intel
-dist/aster-v0.3.0-macos-aarch64.tar.gz    macOS 11+   · Apple Silicon
+dist/aster-v0.4.0-macos-x86_64.tar.gz     macOS 10.15+ · Intel
+dist/aster-v0.4.0-macos-aarch64.tar.gz    macOS 11+   · Apple Silicon
 dist/SHA256SUMS
 ```
 
@@ -195,7 +238,7 @@ export PATH="$HOME/.local/bin:$PATH"
 ```sh
 cd dist
 shasum -a 256 -c SHA256SUMS
-tar -xzf aster-v0.3.0-macos-x86_64.tar.gz
+tar -xzf aster-v0.4.0-macos-x86_64.tar.gz
 mkdir -p ~/.local/bin && mv aster ~/.local/bin/aster
 aster --version
 ```
@@ -293,9 +336,11 @@ aster chat --resume latest
 
 默认 **BUILD** 模式下，Aster 会自动编辑文件并执行沙箱内命令，不再逐次弹窗询问；
 按 `Tab` 可切换到 **PLAN**（只读规划），再按 `Tab` 回到 BUILD。输入 `/` 查看命令
-面板，`/theme` 切换主题，`/context` 查看精确的 1M 上下文占用。`Ctrl+T`、`/new` 或
-点击 `+ New` 可打开新的会话标签页，点击标签或按 `Ctrl+N`/`Ctrl+P` 切换；滚轮滚动
-对话，点击思考标题或工具行可折叠详情。
+面板，`/theme` 切换主题，`/context` 查看精确的上下文占用，`/profile economy` 或
+`/profile quality` 切换省/高质量 Token 配置，`/think` 查看或设置思考强度，`/free`
+查看 OpenCode 免费模型及支持的思考档位。`Ctrl+T`、`/new` 或点击 `+ New` 可打开新的
+会话标签页，点击标签或按 `Ctrl+N`/`Ctrl+P` 切换；滚轮滚动对话，点击思考标题或工具行
+可折叠详情。
 
 ## Provider 与 API 调用说明
 
@@ -339,14 +384,37 @@ aster chat --resume latest
   - `User-Agent: aster/<version>`
 - 模型列表端点：同一根路径下的 `…/v1/models`；`aster models --refresh` 会调用它
   （公开目录不带 Key 也可读取，但付费模型仍需付费或 Go Key）。
-- OpenCode 免费模型仅限官方 OpenCode 客户端使用，外部调用会返回 403，因此
-  Aster 不列出免费模型。
 - OpenCode 模型目录会更新，内置预设只是当前快照；其它允许的模型可用
   `/model <id>` 或 `aster config set model <id>`。
 - 使用量里的 `cost`、`opencode.billing_source`、`opencode.allowance` 会显示在侧
   边栏和 `/status` 中。
-- 不会向 OpenCode 发送 `thinking`；仅当 `effort` 不为 `auto` 时发送
-  `reasoning_effort`。
+- 不会向 OpenCode 发送 `thinking`；`reasoning_effort` 仅在模型能力元数据支持解析后
+  的档位时发送（对支持 toggle 或 `none` 档的模型，关闭思考发送 `"none"`），绝不会发送
+  模型不支持的档位字符串。
+- **OpenCode 免费模型（2026-12-19 快照）：** 公开目录当前列出以下限时免费模型。
+  Aster 在 `/free`、模型选择器 **OpenCode Free** 分组与 `aster models` 中展示；通过
+  `/model` 选择时会使用按量付费端点。OpenCode 文档明确说明免费聊天模型仅限官方
+  OpenCode 客户端使用，其它客户端通常即使带 API Key 也会收到 HTTP 403/429，如被
+  拒绝请改用付费或 Go 模型。部分免费活动会记录或使用请求改进模型（见备注），请勿向
+  这些模型发送机密数据。
+
+  | 模型 | ID | 上下文 | 支持的思考强度 | 备注 |
+  | --- | --- | --- | --- | --- |
+  | Big Pickle | `big-pickle` | 200k | 固定开启（仅 `auto`） | stealth · 数据可能用于改进模型 |
+  | MiMo-V2.6-Flash Free | `mimo-v2.6-flash-free` | 200k | 固定开启（仅 `auto`） | 反馈活动 |
+  | DeepSeek V4.1 Flash Free | `deepseek-v4.1-flash-free` | 200k | `auto/off/low/high/max` | 零保留 |
+  | Iceman Free | `iceman-free` | 262k | 固定开启（仅 `auto`） | stealth · 数据用于改进模型 |
+  | Nemotron 3.5 Super VL Free | `nemotron-3.5-super-vl-free` | 1M | `auto/off/minimal/low/medium/high/xhigh` | NVIDIA 试用日志 |
+  | Nemotron 3.5 Lightning Free | `nemotron-3.5-lightning-free` | 262k | 固定开启（仅 `auto`） | NVIDIA 试用日志 |
+  | Hy4 flash Free | `hy4-flash-free` | 1M | `auto/off/high` | 零保留 |
+  | SubQ Savant 1.4 Free | `subq-savant-1.4-free` | 4.19M | `auto/low/high/max`（默认 high） | beta · 每日限额 · 保留用于滥用审查 |
+  | Muse Ember 1.1 Free | `muse-ember-1.1-free` | 1M | `auto/minimal/low/medium/high/xhigh/max` | 区域限制 · 30 天保留 · 不用于训练 |
+  | Flint 1.1 Free | `flint-v1.1-free` | 262k | 固定开启（仅 `auto`） | 数据可能用于改进模型 |
+  | Jev 1.13 Free | `jev-1.13-free` | 64k | 无推理 | 仅决策（System One）API，不可用于聊天/工具 |
+
+  `aster models --refresh` 会读取实时目录并打印当前的 `think …` 与 `free` 标记；
+  官方文档偶尔还会列出仅部分区域可用的额外活动（如 Tidepool Alpha Free），公开目录
+  可能不会返回。
 
 ### 端点安全
 
@@ -364,16 +432,18 @@ aster chat --resume latest
   显示 `‹`/`›`。当前标签高亮并使用实时会话标题；其它标签保留各自的会话、对话记录、
   滚动位置与输入草稿。
 - **顶栏**：Provider · 模型、模式徽标（`BUILD` / `PLAN` / `ASK`）、工作区、费用或
-  Token、以及实时上下文监控条（进度条 + 百分比 + 已用/1M 窗口）。
+  Token、以及实时上下文监控条（进度条 + 百分比 + 已用/真实窗口；免费与较小窗口模型
+  会显示真实窗口，如 `200k`、`262k`）。
 - **对话区**：用户消息、流式 Markdown、可折叠的思考过程、带可点击详情行的工具卡片、
   提示与错误。
 - **侧边栏**（104 列以上且主区域 19 行以上，约 25 行终端高度）：`PLAN`、`CHANGES`、
-  `CONTEXT`（进度条、已用/1M 窗口、Provider 上报的 `last reply actual`）、`USAGE`。
+  `CONTEXT`（进度条、已用/真实窗口、Provider 上报的 `last reply actual`）、`USAGE`。
   `Ctrl+B` 开关；点击区块标题打开对应浮层。
 - **命令面板**：输入 `/` 时浮在输入框上方，实时筛选并显示说明；点击某行立即执行。
-- **输入框**：按模式着色的圆角边框和标题（`BUILD · auto tools · sandboxed`、
-  `PLAN · read-only planning`、`ASK · ask before changes`），支持多行、按字素移动
-  光标、括号粘贴、历史记录；点击标题切换模式。
+- **输入框**：按模式着色的圆角边框和标题。标题始终显示实际思考强度（`think auto`、
+  `think low`、`think max` 等）；仅当 Token 配置为 economy/quality 时额外显示
+  **`SAVE TOKENS`** 或 **`HIGH QUALITY`** 徽标，normal 模式不显示配置徽标。支持多行、
+  按字素移动光标、括号粘贴、历史记录；点击标题切换模式。
 - **底栏**：上下文相关提示、旋转指示器与耗时、短暂 Toast、滚动位置提示。
 
 ### 快捷键
@@ -431,13 +501,16 @@ aster chat --resume latest
 | 命令 | 说明 |
 | --- | --- |
 | `/help` | 帮助浮层 |
-| `/model [id]` | 打开模型选择器（DeepSeek / OpenCode Go / OpenCode 按量付费）或直接设置 id |
+| `/model [id]` | 打开模型选择器（DeepSeek / OpenCode Go / OpenCode 按量付费 / OpenCode Free）或直接设置 id |
 | `/provider [deepseek\|opencode] [go\|payg]` | 切换 provider 或 OpenCode 套餐（无参数打开模型选择器） |
 | `/theme [name]` | 打开带实时预览的主题选择器，或按名称/id 切换 |
 | `/mode [build\|plan\|ask]` | 查看或设置模式（`Tab` 在 BUILD/PLAN 间切换） |
 | `/plan` · `/build` | 直接切换到 PLAN 或 BUILD |
-| `/context` | 打开精确的 1M 上下文监控（有效占用、基线、分项拆解、950k 阈值、最大消息） |
+| `/profile [normal\|economy\|quality]` | 查看 Token 配置说明与当前有效限制，或设置 normal（默认、不显示徽标）、economy（省 Token，`SAVE TOKENS` 徽标）、quality（高质量，`HIGH QUALITY` 徽标）；别名 `/tokens`、`/spend` |
+| `/think [auto\|off\|minimal\|low\|medium\|high\|xhigh\|max]` | 查看配置/实际思考强度、模型默认档与支持档位，或为当前模型设置受支持的档位；别名 `/thinking`、`/effort` |
+| `/context` | 打开精确的上下文监控（有效占用、真实窗口、基线、分项拆解、配置相关阈值、最大消息） |
 | `/compact` | 手动摘要压缩更早的对话 |
+| `/free` | 列出 OpenCode 免费模型、上下文窗口、支持的思考强度、访问限制与隐私提示 |
 | `/new [title]` | 在新标签页开始新会话 |
 | `/fork [title]` | 将当前对话分叉为新会话（新 id）并在新标签页打开 |
 | `/tab [n\|next\|prev]` | 查看标签状态，或按编号/相对方向切换标签 |
@@ -454,7 +527,8 @@ aster chat --resume latest
 | `/connect` | 掩码输入并保存 API Key（`0600`） |
 | `/quit` | 退出 |
 
-别名：`/models` → `/model`，`/clear` → `/new`，`/auth`、`/login` → `/connect`，
+别名：`/models` → `/model`，`/clear` → `/new`，`/tokens`、`/spend` → `/profile`，
+`/thinking`、`/effort` → `/think`，`/auth`、`/login` → `/connect`，
 `/exit`、`/q` → `/quit`，`/?` → `/help`。
 
 ### 模式
@@ -495,15 +569,66 @@ xterm 256 色：
 - `truecolor = "auto"`（默认）按 `COLORTERM` / 终端类型选择 RGB 或 256 色；
   `truecolor = "on"` / `"off"` 强制执行；`NO_COLOR` 使用无彩色修饰符主题。
 
+## Token 配置与思考强度
+
+### Token 配置（normal / economy / quality）
+
+Token 配置是一键式的“Token 消耗 ↔ 模型效果”权衡，**不会放宽任何安全边界**：工作区
+隔离、BUILD/PLAN/ASK 模式门控、命令策略、环境变量清理与 Seatbelt 在所有配置下完全
+一致。
+
+| 配置 | 界面徽标 | 自动思考 | 上下文预算（1M 模型） | 工具输出 | 每回合步数（默认 32） |
+| --- | --- | --- | --- | --- | --- |
+| **normal**（默认） | 不显示 | 使用配置的 `thinking`/`effort`（默认 `auto`） | 完整窗口，950k 触发 | 配置上限（默认 24k） | 配置值（默认 32） |
+| **economy** | `SAVE TOKENS` | 支持则 `off`，否则最低档 | 50%（500k 预算，450k 触发） | 上限收紧至 12k 字符 | 减半，最多 16 |
+| **quality** | `HIGH QUALITY` | 模型支持的最高档 | 完整窗口，950k 触发 | 至少 48k 字符 | 翻倍，最多 100 |
+
+- 配置方式：`/profile normal|economy|quality`（别名 `/tokens`、`/spend`）、
+  `config.toml` 中 `profile = "normal"`、`aster config set profile economy`，或
+  `aster chat`/`run --profile economy`。
+- 无参数 `/profile` 打开说明浮层并显示当前有效限制（较小窗口或免费模型会显示实际
+  数值，例如 200k 模型在 economy 下为 100k 预算 / 90k 触发）。
+- 配置徽标**只在 economy/quality 时显示**在输入框标题中；normal 模式不显示任何配置
+  徽标，默认界面保持不变。实际思考强度标签始终显示。
+- 仅当 `thinking` 与 `effort` 都为 `auto` 时配置才决定自动思考档位；显式 `/think`
+  会覆盖思考档位，但上下文预算、工具输出与步数限制仍按当前配置生效。
+
+### 思考强度
+
+- 输入框标题始终显示实际生效的思考强度（`think auto`、`think off`、`think low`、
+  `think high`、`think max` 等）；`/status`、`/think`、`/context`、`/profile` 与模型
+  选择器会显示配置值、实际档位与模型支持的档位。
+- 无参数 `/think`（别名 `/thinking`、`/effort`）打开按模型能力生成的说明浮层，包含
+  模型默认档与支持档位；`/think <level>` 仅在当前模型支持时接受 `auto`、`off`、
+  `minimal`、`low`、`medium`、`high`、`xhigh`、`max`，否则报错并列出支持档位。
+- **DeepSeek** 支持 `auto/off/low/high/max`，按官方规则映射别名
+  （`minimal`/`low` → `low`，`medium`/`high`/`xhigh` → `high`，`max` → `max`）；
+  请求发送 `thinking`（`enabled`/`disabled`）与 `reasoning_effort`（`low`/`high`/`max`）。
+- **OpenCode** 使用模型目录的能力元数据：
+  - `auto` 不发送 `reasoning_effort`（由服务端/模型默认决定）。
+  - `off` 仅在模型具备 toggle 或显式 `none` 档时发送 `reasoning_effort: "none"`
+    （如 `deepseek-v4.1-flash-free`、`hy4-flash-free`、`qwen3.8-max`、`minimax-m3`、
+    按量付费的 `deepseek-v4.1-flash`）。
+  - 显式档位仅在模型支持时发送；切换模型后不支持的设置会映射到最近的支持档位（相同
+    距离偏向更低档位）；固定推理模型不会收到非法 effort 参数。
+- `/model` 选择器每行以 `think <支持档位>` 开头；`/free` 列出每个免费模型的档位；
+  `aster models` 打印 `think:` 列，`aster models --refresh` 解析实时
+  `capabilities.reasoning` 元数据与 `free` 标记。
+- 设置持久化为 `config.toml` 中的 `thinking`/`effort`，同时支持 `--thinking`、
+  `--effort`、`--profile` 与 `aster config set`。
+
 ## 上下文监控
 
-- **真实窗口与自动预算**：DeepSeek 与 OpenCode 内置预设的上下文窗口为
-  **1,000,000 Token**（自定义 id 同样回退为 1M）。默认 `context_tokens = 0` 表示
-  *自动*：预算等于真实模型窗口，自动压缩在 **950k Token** 触发（预留 50k 余量给
-  当前请求与回复）。显式设置 `context_tokens`（8,000–4,000,000）时预算为该值并在
-  其 95% 触发；界面分母仍显示真实 1M 窗口。
+- **真实窗口与自动预算**：以每个模型的真实上下文窗口为分母与自动预算：DeepSeek
+  与多数付费 OpenCode 预设为 **1,000,000 Token**，Kimi K3/K3.1 Pro 为 1,048,576，
+  `qwen3.8-max` 为 262,144，`minimax-m3` 为 512,000，`mistral-large-4` 为
+  524,288，免费模型为 200k–4.19M，自定义 id 回退为 1M。默认 `context_tokens = 0`
+  表示*自动*：1M 及以上预算保留 50k 余量（1M 即 **950k 触发**），更小窗口保留 10%
+  余量（如 200k 模型为 180k 触发）。economy 配置会先减半预算（1M 为 500k 预算 /
+  450k 触发；200k 为 100k / 90k）。显式 `context_tokens`（8,000–4,000,000）按有效
+  预算的 95% 触发；界面分母仍显示真实模型窗口。
 - **旧配置迁移**：v0.1 配置中旧的默认值 `context_tokens = 96000`（且没有
-  `config_version = 2`）会自动迁移为 `0`（自动 1M）并给出警告；其它显式预算保留。
+  `config_version = 2`）会自动迁移为 `0`（自动模型窗口）并给出警告；其它显式预算保留。
 - **精确测量**：Aster 记录：
   - **测量基线**：最近一次模型响应 Provider 上报的 prompt Token，加上随后的
     assistant 回复以及在它之后追加的每条消息的估算 Token；工具结果或新用户消息之后
@@ -512,16 +637,16 @@ xterm 256 色：
     压缩摘要与计划；在首次 Provider 回复前使用，并在 `/context` 中展示分项拆解。
   - 压缩、裁剪或 fork 后会重置测量基线，直到下一次回复。
 - **监控入口**：
-  - **顶栏**：彩色迷你进度条、相对 1M 窗口的精确百分比（如 `0.22%`、`41%`）与
-    `已用/1M`（如 `2.2k/1M`）。
-  - **侧边栏 CONTEXT**：8 格进度条、相同百分比、`已用/1M tokens`，以及有回复后的
+  - **顶栏**：彩色迷你进度条、相对真实窗口的精确百分比（如 `0.22%`、`41%`）与
+    `已用/窗口`（如 `2.2k/1M`、`2.1k/200k`）。
+  - **侧边栏 CONTEXT**：8 格进度条、相同百分比、`已用/窗口 tokens`，以及有回复后的
     `last reply N actual`。
-  - **`/context`**：有效占用（分母 1M）、Provider 上报的最近回复、测量基线及新增
-    消息 Token、有效来源、本地下一次请求估算、系统提示词/项目说明/工具/对话/摘要/
-    计划分项拆解、自动压缩触发阈值与当前预算占用，以及占用最大的 5 条消息（角色、
-    序号、估算 Token、内容预览）。
-- **自动上下文压缩**：每次请求前有效占用超过阈值（自动模式 950k，显式预算 95%）时
-  触发：
+  - **`/context`**：有效占用（分母为真实窗口）、Provider 上报的最近回复、测量基线及
+    新增消息 Token、有效来源、本地下一次请求估算、Token 配置与实际思考强度、系统
+    提示词/项目说明/工具/对话/摘要/计划分项拆解、与配置相关的自动压缩触发阈值与当前
+    预算占用，以及占用最大的 5 条消息（角色、序号、估算 Token、内容预览）。
+- **自动上下文压缩**：每次请求前有效占用超过阈值（1M 自动窗口 950k、economy 450k、
+  显式预算 95%）时触发：
   - 在用户消息边界切分较早的轮次，用非思考、无工具的静默请求生成摘要（对话转录最多
     500,000 字符，摘要最多 12,000 字符），替换为一条 system 摘要消息；近期轮次保持
     原文。当前请求随后在**同一回合**基于压缩后的历史继续执行。
@@ -536,6 +661,8 @@ xterm 256 色：
 aster run "解释这个仓库的架构"
 aster run --read-only --json "列出 src/auth.rs 中风险较高的部分"
 aster run "为 src/parser.rs 添加单元测试并运行"        # 默认 BUILD：无需审批提示
+aster run --profile economy "总结这个模块"              # 省 Token、较低效果
+aster run --profile quality --effort max "审查这个设计" # 高质量、更多 Token
 aster run --ask "重构解析器"                           # 修改前逐项审批
 echo "总结项目中的 TODO" | aster run --read-only
 aster run --resume latest "现在更新 README"
@@ -548,7 +675,7 @@ aster run --resume latest "现在更新 README"
 
 ```json
 {
-  "version": "0.3.0",
+  "version": "0.4.0",
   "session_id": "ses_…",
   "provider": "deepseek",
   "opencode_plan": "go",
@@ -676,8 +803,9 @@ model = "glm-5.3"                # 当前模型 id
 opencode_plan = "go"             # go | payg
 deepseek_base_url = ""           # 空 = https://api.deepseek.com
 opencode_base_url = ""           # 空 = 按套餐使用默认端点
-thinking = "auto"                # auto | on | off （仅 DeepSeek）
-effort = "auto"                  # auto | low | medium | high | xhigh | max
+thinking = "auto"                # auto | on | off（DeepSeek；OpenCode 使用 effort）
+effort = "auto"                  # auto | minimal | low | medium | high | xhigh | max
+profile = "normal"               # normal（默认，不显示徽标）| economy | quality
 mode = "build"                   # build（默认，自动工具）| plan | ask
 theme = "one-atom-dark"          # 任意内置主题 id
 show_reasoning = true
@@ -685,7 +813,7 @@ max_steps = 32                   # 每回合最大步数 1..=100
 max_retries = 3                  # 产出前 429/5xx 重试次数 0..=8
 command_timeout_secs = 120       # 默认命令超时 1..=3600
 config_version = 2               # 内部配置版本（用于迁移）
-context_tokens = 0               # 0 = 自动 1M 窗口（950k 触发）；或 8000..=4000000 显式预算（95% 触发）
+context_tokens = 0               # 0 = 自动模型窗口；或 8000..=4000000 显式预算（95% 触发）
 max_tool_output = 24000          # 返回模型的工具输出字符上限 1000..=200000
 max_tokens = 0                   # 0 = 服务端默认；否则 256..=393216
 sandbox = "auto"                 # auto | off（macOS Seatbelt）
@@ -695,8 +823,12 @@ truecolor = "auto"               # auto | on | off（256 色回退）
 
 配置损坏或缺失时会安全回退到默认值并给出警告；越界数字会自动钳制。旧配置中的
 `mode = "auto"` 会加载为 BUILD，`mode = "readonly"` 会加载为 PLAN。旧版 v0.1 的
-`context_tokens = 96000`（没有 `config_version = 2`）会自动迁移为 `0`（自动 1M，
-950k 触发自动压缩）；随时可用 `aster config set context_tokens 0` 恢复自动模式。
+`context_tokens = 96000`（没有 `config_version = 2`）会自动迁移为 `0`（自动模型
+窗口）；随时可用 `aster config set context_tokens 0` 恢复自动模式。`profile` 默认
+`normal`，`aster config set profile economy|quality` 切换 Token 配置。
+`thinking`/`effort` 是 `/think` 的持久化形式；切换模型时会保留设置并把不支持的档位
+安全映射到最近的支持档位。OpenCode 免费模型建议通过 `/model`（**OpenCode Free** 分组）
+选择，会自动切换到按量付费套餐；手动编辑配置时需同时设置 `opencode_plan = "payg"`。
 未知主题会给出警告并回退到 `one-atom-dark`。推荐用 `aster config set <key> <value>`
 单项修改，或编辑文件后运行 `aster doctor` 检查。
 
@@ -721,7 +853,10 @@ truecolor = "auto"               # auto | on | off（256 色回退）
   改名，并保留权限。
 - **BUILD 自动但有边界**：默认 BUILD 不弹审批框，但每条命令仍经过安全策略护栏、
   环境变量密钥清理、独立进程组超时/取消处理，以及 macOS Seatbelt 沙箱；PLAN 模式
-  阻断全部修改类工具；可选 ASK 模式恢复逐次审批。
+  阻断全部修改类工具；可选 ASK 模式恢复逐次审批。Token 配置与思考强度只改变模型参数
+  与限制，绝不会放宽模式门控、工作区隔离、命令策略或 Seatbelt。免费 OpenCode 活动
+  带有隐私提示（部分会记录或用于改进模型），选择时会显示警告；Aster 不会把数据发送到
+  你未选择的模型。
 - **macOS Shell 沙箱**：`sandbox = "auto"` 时通过 `/usr/bin/sandbox-exec` 运行命令，
   生成的 Seatbelt 配置：
   - 只允许写工作区、临时目录、`/private/tmp`、`/dev/null` 以及常见开发下载缓存
@@ -767,21 +902,26 @@ sh scripts/build-release.sh
   `.git` 拒绝、工具参数/执行、Shell 策略、环境变量清理、进程组超时、真实 macOS
   Seatbelt 配置、DeepSeek 推理回传、工具调用拼装、主题配色与 RGB→256 转换、斜杠命令
   过滤/补齐、主题实时预览/应用/取消、Tab 切换 BUILD/PLAN、会话标签与运行中保护、
-  fork/rename/export、鼠标点击/滚轮命中测试、1M 上下文辅助函数、旧配置迁移与精确
-  上下文标签。
+  fork/rename/export、鼠标点击/滚轮命中测试、上下文辅助函数、旧配置迁移与精确
+  上下文标签、Token 配置与有效限制、官方与免费模型的思考强度解析/校验、OpenCode
+  能力元数据解析（思考档位、free 标记）。
 - 集成测试（本地模拟 HTTP/1.1 服务端）：DeepSeek 流式工具调用与 `reasoning_content`
   回传、OpenCode 请求头与计费字段、`Retry-After` 重试、错误脱敏、流中断、截断的
   工具调用不执行、BUILD 无需审批执行、PLAN 拦截臆造修改、ASK 拒绝/本回合允许、
   只读工具列表、950k 触发（1M 自动窗口）的自动上下文压缩与摘要失败回退裁剪（均在同一
-  回合继续）、Provider prompt Token 基线、流式取消、CLI 文本/JSON 输出、CLI fork/恢复、
-  `SIGINT` 子进程清理、`doctor` 与 `models --refresh`。
+  回合继续）、Provider prompt Token 基线、Token 配置（normal/economy/quality）对请求
+  参数的影响、DeepSeek/OpenCode 按模型能力解析的推理参数、流式取消、CLI 文本/JSON
+  输出、CLI `models`/`doctor` 的配置与思考强度输出、CLI fork/恢复、`SIGINT` 子进程
+  清理、`doctor` 与 `models --refresh`。
 - 渲染测试：20×8 到 140×40 的多种终端尺寸，覆盖欢迎页、对话、侧边栏、运行/滚动
-  底栏、标签栏与溢出导航、审批弹窗、斜杠命令面板、模型/会话/主题选择器、掩码 Key
-  输入、上下文监控与信息浮层，以及 truecolor、256 色与无彩色三种主题。
+  底栏、标签栏与溢出导航、仅非 normal 显示的 Token 配置徽标与始终显示的 think 标签、
+  带思考档位的免费模型选择器行、审批弹窗、斜杠命令面板、模型/会话/主题选择器、掩码
+  Key 输入、上下文监控与信息浮层，以及 truecolor、256 色与无彩色三种主题。
 - 另通过真实 PTY + 模拟服务端进行了端到端冒烟验证：欢迎页与标签栏、`/` 引导与过滤、
-  BUILD 自动执行、主题实时预览、`Ctrl+J` 多行输入、`Tab` 切换 BUILD/PLAN 并持久化、
-  精确 `/context`、`/fork`、`/rename`、`/export`、`/sessions`、`/new`、`/tab`、
-  `/close` 与实时标签切换、SGR 鼠标滚轮/点击、`Esc` 取消与恢复、`/quit`。
+  BUILD 自动执行、`/profile`、`/think`、`/free`、配置徽标显示/隐藏与 think 强度显示、
+  主题实时预览、`Ctrl+J` 多行输入、`Tab` 切换 BUILD/PLAN 并持久化、精确 `/context`、
+  `/fork`、`/rename`、`/export`、`/sessions`、`/new`、`/tab`、`/close` 与实时标签
+  切换、SGR 鼠标滚轮/点击、`Esc` 取消与恢复、`/quit`。
 
 ## 项目结构
 
@@ -789,10 +929,10 @@ sh scripts/build-release.sh
 src/
   main.rs        精简入口（SIGPIPE、错误格式化）
   cli.rs         clap 命令：chat、run、models、sessions（含 fork）、auth、config、doctor
-  config.rs      类型化配置、路径、覆盖项与旧版 mode 兼容
+  config.rs      类型化配置、路径、覆盖项、Token 配置、思考强度解析与旧版迁移
   auth.rs        API Key 包装、环境变量/文件解析、私有存储
   provider.rs    Provider、套餐、端点规范化与 URL 安全校验
-  models.rs      内置 1M 上下文模型预设与实时目录解析
+  models.rs      内置付费/免费模型预设（上下文与推理能力）与实时目录解析
   api.rs         Chat Completions 客户端：SSE 累积、重试、错误映射
   sse.rs         有界 Server-Sent Events 读取器
   agent.rs       Agent 循环、模式门控、工具审批、上下文压缩、事件
@@ -806,13 +946,13 @@ src/
   markdown.rs    Markdown/纯文本渲染与显示宽度换行
   theme.rs       11 套 RGB 主题、自动 256 色转换、NO_COLOR
   input.rs       按字素移动的多行输入编辑器
-  app.rs         TUI 状态机、会话标签、斜杠面板、浮层、上下文监控与按键/鼠标处理
+  app.rs         TUI 状态机、会话标签、斜杠面板、Token 配置/思考/免费模型浮层、上下文监控与按键/鼠标处理
   ui.rs          ratatui 渲染、标签栏与鼠标命中区域
   tui.rs         终端生命周期、信号与事件循环
   sanitize.rs    终端/双向字符清理与截断
 tests/
   integration.rs 模拟 HTTP 服务端 + Agent/CLI 端到端测试
-dist/            预编译 macOS v0.3.0 归档与 SHA256SUMS
+dist/            预编译 macOS v0.4.0 归档与 SHA256SUMS
 scripts/         发布构建脚本
 ```
 
@@ -832,10 +972,16 @@ scripts/         发布构建脚本
   OpenCode Console 的 Chat Completions 转换接入；DeepSeek 使用其 OpenAI 兼容接口。
 - **暂不支持图片/PDF 输入、MCP、插件、子 Agent**；当前重点是把面向文本编码的核心
   循环在旧 Mac 上做到完整、可靠、安全。
-- **OpenCode 免费模型** 仅限官方 OpenCode 客户端，Aster 无法调用。
-- **模型目录会变化**：内置预设是快照，新模型请用 `aster models --refresh` 与
-  `/model <id>`；自定义模型 id 使用 1M 回退上下文窗口；若网关模型窗口更小，请显式
-  设置 `context_tokens`。
+- **OpenCode 免费模型** 已列出并可选择，但 OpenCode 文档说明其仅限官方 OpenCode
+  客户端使用，Aster 请求通常会收到 HTTP 403/429；限时活动可能受区域限制，部分会记录
+  或使用请求改进模型。
+- **模型目录会变化**：内置预设与思考能力是 2026-12-19 公开目录的快照，新模型请用
+  `aster models --refresh` 与 `/model <id>`；实时刷新输出包含当前 `think` 档位与
+  `free` 标记。自定义模型 id 使用 1M 回退上下文窗口并透传配置的思考档位；若网关模型
+  窗口更小，请显式设置 `context_tokens`。
+- **Token 配置只是权衡，不是效果保证**：economy 降低推理档位与各项限制（效果可能
+  下降），quality 提高档位与限制（Token 消耗上升）；显式 `/think` 优先于配置的自动
+  思考选择，不同 Provider 的 Token 计数也会因分词器而异。
 - **等待慢模型时的取消**：需要等下一个流式分片到达（或请求结束）才生效；命令类工具
   在一个轮询周期内取消并杀掉进程组。
 

@@ -263,13 +263,14 @@ fn run_turn(
             return;
         }
     };
+    let effective_think = config.effective_think();
     let api = match ApiClient::new(
         endpoint,
         api_key,
         config.model.clone(),
         session.id.clone(),
-        config.thinking,
-        config.effort,
+        effective_think.thinking,
+        effective_think.effort,
         config.max_tokens,
         config.max_retries,
     ) {
@@ -351,7 +352,7 @@ fn run_turn(
                 NoticeLevel::Warn,
                 format!(
                     "Reached the maximum of {} steps. Send “continue” to keep going, or raise max_steps.",
-                    config.max_steps
+                    config.effective_max_steps()
                 ),
             );
             finish(tx, session, TurnOutcome::MaxSteps, None);
@@ -453,9 +454,11 @@ fn run_chat(
 ) -> TurnResult {
     let budget = config.context_budget();
     let threshold = config.compaction_threshold();
+    let max_steps = config.effective_max_steps();
+    let tool_output_limit = config.effective_max_tool_output();
     let mut allowed_session: HashSet<ToolKind> = HashSet::new();
 
-    for step in 1..=config.max_steps {
+    for step in 1..=max_steps {
         if cancel.load(Ordering::Relaxed) {
             return TurnResult::Cancelled;
         }
@@ -703,7 +706,7 @@ fn run_chat(
                     );
                     session.messages.push(ChatMessage::tool(
                         call.id.clone(),
-                        bound_tool_output(&output, config.max_tool_output),
+                        bound_tool_output(&output, tool_output_limit),
                     ));
                     let _ = store.save(session);
                     continue;
@@ -743,7 +746,7 @@ fn run_chat(
                 );
                 session.messages.push(ChatMessage::tool(
                     call.id.clone(),
-                    bound_tool_output(&outcome.output, config.max_tool_output),
+                    bound_tool_output(&outcome.output, tool_output_limit),
                 ));
                 let _ = store.save(session);
                 continue;
@@ -803,7 +806,7 @@ fn run_chat(
                 );
                 session.messages.push(ChatMessage::tool(
                     call.id.clone(),
-                    bound_tool_output(&outcome.output, config.max_tool_output),
+                    bound_tool_output(&outcome.output, tool_output_limit),
                 ));
                 let _ = store.save(session);
                 continue;
@@ -831,7 +834,7 @@ fn run_chat(
                 session.plan = plan.clone();
                 send(tx, AgentEvent::PlanUpdated(plan.clone()));
             }
-            let bounded = bound_tool_output(&outcome.output, config.max_tool_output);
+            let bounded = bound_tool_output(&outcome.output, tool_output_limit);
             send(
                 tx,
                 AgentEvent::ToolFinished {

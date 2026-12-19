@@ -1170,16 +1170,40 @@ fn render_input(
         Mode::Ask => "ask before changes",
     };
     let title_label = format!(" {} ", mode.label());
-    let title_desc = format!("· {mode_desc} ");
-    let title_width =
-        UnicodeWidthStr::width(title_label.as_str()) + UnicodeWidthStr::width(title_desc.as_str());
-    if !dimmed && title_width + 2 <= area.width as usize {
-        app.hit_regions.input_title = Some(Rect::new(area.x + 1, area.y, title_width as u16, 1));
+    let mut title_spans: Vec<Span<'static>> = vec![Span::styled(title_label, mode_style)];
+    if let Some(badge) = app.config.profile.badge() {
+        let badge_color = match app.config.profile {
+            crate::config::TokenProfile::Economy => theme.warn,
+            crate::config::TokenProfile::Quality => theme.accent2,
+            crate::config::TokenProfile::Normal => theme.muted,
+        };
+        title_spans.push(Span::styled(
+            format!("· {badge} "),
+            Style::default()
+                .fg(if dimmed { theme.muted } else { badge_color })
+                .add_modifier(Modifier::BOLD),
+        ));
     }
-    let title = Line::from(vec![
-        Span::styled(title_label, mode_style),
-        Span::styled(title_desc, Style::default().fg(theme.muted)),
-    ]);
+    title_spans.push(Span::styled(
+        format!("· think {} ", app.config.think_display_label()),
+        Style::default().fg(if dimmed { theme.dim } else { theme.muted }),
+    ));
+    title_spans.push(Span::styled(
+        format!("· {mode_desc} "),
+        Style::default().fg(theme.muted),
+    ));
+    let title_width: usize = title_spans
+        .iter()
+        .map(|span| UnicodeWidthStr::width(span.content.as_ref()))
+        .sum();
+    if !dimmed && area.width > 2 {
+        let visible_width = title_width.min(area.width.saturating_sub(2) as usize);
+        if visible_width > 0 {
+            app.hit_regions.input_title =
+                Some(Rect::new(area.x + 1, area.y, visible_width as u16, 1));
+        }
+    }
+    let title = Line::from(title_spans);
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
@@ -3233,5 +3257,81 @@ mod tests {
             rx.try_recv().expect("approval decision"),
             ApprovalDecision::AllowOnce
         );
+    }
+
+    #[test]
+    fn renders_token_profile_badges_only_when_non_normal_and_always_shows_think() {
+        let (_dir, mut app) = test_app();
+        let output = draw(&mut app, 120, 30);
+        assert!(output.contains("think auto"), "{output}");
+        assert!(!output.contains("SAVE TOKENS"), "{output}");
+        assert!(!output.contains("HIGH QUALITY"), "{output}");
+
+        app.config.profile = crate::config::TokenProfile::Economy;
+        let output = draw(&mut app, 120, 30);
+        assert!(output.contains("SAVE TOKENS"), "{output}");
+        assert!(output.contains("think low"), "{output}");
+        assert!(!output.contains("HIGH QUALITY"), "{output}");
+
+        app.config.profile = crate::config::TokenProfile::Quality;
+        let output = draw(&mut app, 120, 30);
+        assert!(output.contains("HIGH QUALITY"), "{output}");
+        assert!(output.contains("think max"), "{output}");
+        assert!(!output.contains("SAVE TOKENS"), "{output}");
+
+        app.config.profile = crate::config::TokenProfile::Normal;
+        app.config.set_think("high").unwrap();
+        let output = draw(&mut app, 120, 30);
+        assert!(output.contains("think high"), "{output}");
+        assert!(!output.contains("SAVE TOKENS"), "{output}");
+
+        app.config.set_think("auto").unwrap();
+        app.config.opencode_plan = crate::provider::OpenCodePlan::Payg;
+        app.config.model = "big-pickle".to_owned();
+        let output = draw(&mut app, 120, 30);
+        assert!(output.contains("think on"), "{output}");
+    }
+
+    #[test]
+    fn model_picker_lists_free_models_with_thinking_strengths_and_click_selects() {
+        let (_dir, mut app) = test_app();
+        app.overlay = Some(Overlay::Models {
+            choices: crate::models::bundled_choices(),
+            selected: 0,
+            filter: "free".to_owned(),
+        });
+        let output = draw(&mut app, 120, 36);
+        assert!(output.contains("OpenCode Free"), "{output}");
+        assert!(output.contains("Big Pickle"), "{output}");
+        assert!(output.contains("DeepSeek V4.1 Flash Free"), "{output}");
+        assert!(output.contains("think auto/off/low/high/max"), "{output}");
+        assert!(output.contains("think auto (fixed on)"), "{output}");
+        assert!(output.contains("Hy4 flash Free"), "{output}");
+
+        // Clicking the free DeepSeek row applies it and switches to payg.
+        app.overlay = Some(Overlay::Models {
+            choices: crate::models::bundled_choices(),
+            selected: 0,
+            filter: "deepseek-v4.1-flash-free".to_owned(),
+        });
+        let output = draw(&mut app, 120, 36);
+        assert!(output.contains("DeepSeek V4.1 Flash Free"), "{output}");
+        let (rect, index) = *app
+            .hit_regions
+            .overlay_rows
+            .first()
+            .expect("free model row");
+        let choice = crate::models::bundled_choices()[index].clone();
+        assert_eq!(choice.id, "deepseek-v4.1-flash-free");
+        click(&mut app, rect.x + 2, rect.y);
+        assert!(app.overlay.is_none());
+        assert_eq!(app.config.model, "deepseek-v4.1-flash-free");
+        assert_eq!(
+            app.config.opencode_plan,
+            crate::provider::OpenCodePlan::Payg
+        );
+        let output = draw(&mut app, 120, 30);
+        assert!(output.contains("think auto"), "{output}");
+        assert!(output.contains("2.1k/200k"), "{output}");
     }
 }

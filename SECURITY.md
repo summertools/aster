@@ -23,7 +23,9 @@ Aster assumes:
 - **BUILD mode (the default) allows the model to edit files and run commands
   without per-call confirmation.** Choose it only for repositories and prompts
   you trust. PLAN mode is read-only; optional ASK mode restores per-call
-  approval prompts.
+  approval prompts. Token profiles (`normal`/`economy`/`quality`) and `/think`
+  only tune model parameters and limits; they never relax mode gates, workspace
+  confinement, the command policy, or the Seatbelt sandbox.
 
 Aster does **not** defend against a compromised local account, a malicious
 provider, kernel or hypervisor exploits, or a user who approves a harmful call.
@@ -193,8 +195,22 @@ repositories you trust.
   commands run with your user's network identity.
 - Keep `sandbox = "auto"` unless a build genuinely needs files outside the
   workspace; consider a container or VM for untrusted code.
-- Use `/context` to monitor context growth; on 1M-token models the default
-  automatic budget is the full 1M window and auto-compaction triggers at 950k
-  tokens (an explicit `context_tokens` override triggers at 95% of that budget).
+- Use `/context` to monitor context growth; automatic mode uses each model's
+  real window (1M-4M, with 50k headroom on 1M+ budgets and 10% on smaller
+  windows). The economy profile halves the effective budget; an explicit
+  `context_tokens` override triggers at 95% of the effective budget.
+- **Free model promotions:** OpenCode bundles limited-time free models with
+  varying retention policies — some providers log or use requests to improve
+  the model (see `/free` and the notes in each model row). Aster warns when a
+  free model is selected but cannot enforce provider-side data handling; do
+  not send confidential material to models whose notes say data is logged or
+  used for training. OpenCode's documentation also says free-tier chat models
+  are restricted to the official OpenCode client and other clients normally
+  receive HTTP 403/429; Aster reports that refusal and never bypasses it.
+- **Thinking strength and token profiles:** settings are validated against
+  model capabilities from the bundled catalogue snapshot; unsupported levels
+  are refused by `/think` or mapped to the nearest supported level when the
+  model changes. OpenCode requests never include unsupported reasoning effort
+  values and never send DeepSeek's `thinking` extension.
 - Release archives are not Apple-notarized; verify `SHA256SUMS` before removing
   the quarantine attribute on a downloaded binary.

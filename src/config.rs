@@ -60,11 +60,12 @@ impl fmt::Display for ThinkingMode {
 }
 
 /// Reasoning effort hint.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Effort {
     #[default]
     Auto,
+    Minimal,
     Low,
     Medium,
     High,
@@ -74,22 +75,34 @@ pub enum Effort {
 
 impl Effort {
     pub fn parse(value: &str) -> Result<Self> {
+        let cleaned = value.trim().to_ascii_lowercase();
+        if let Some(effort) = Self::from_level_name(&cleaned) {
+            return Ok(effort);
+        }
+        Err(AsterError::config(format!(
+            "invalid effort '{cleaned}' (expected auto, minimal, low, medium, high, xhigh, or max)"
+        )))
+    }
+
+    /// Parse a canonical catalogue effort name (no aliases beyond the common
+    /// spellings accepted by both DeepSeek and OpenCode).
+    pub fn from_level_name(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
-            "auto" | "default" => Ok(Self::Auto),
-            "minimal" | "low" => Ok(Self::Low),
-            "medium" | "med" => Ok(Self::Medium),
-            "high" => Ok(Self::High),
-            "xhigh" | "extra-high" => Ok(Self::Xhigh),
-            "max" | "ultra" => Ok(Self::Max),
-            other => Err(AsterError::config(format!(
-                "invalid effort '{other}' (expected auto, low, medium, high, xhigh, or max)"
-            ))),
+            "auto" | "default" => Some(Self::Auto),
+            "minimal" => Some(Self::Minimal),
+            "low" => Some(Self::Low),
+            "medium" | "med" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            "xhigh" | "extra-high" => Some(Self::Xhigh),
+            "max" | "ultra" => Some(Self::Max),
+            _ => None,
         }
     }
 
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Auto => "auto",
+            Self::Minimal => "minimal",
             Self::Low => "low",
             Self::Medium => "medium",
             Self::High => "high",
@@ -102,9 +115,20 @@ impl Effort {
     pub const fn deepseek_value(self) -> Option<&'static str> {
         match self {
             Self::Auto => None,
-            Self::Low => Some("low"),
+            Self::Minimal | Self::Low => Some("low"),
             Self::Medium | Self::High | Self::Xhigh => Some("high"),
             Self::Max => Some("max"),
+        }
+    }
+
+    /// Canonical DeepSeek strength after applying DeepSeek's documented
+    /// compatibility aliases (`minimal` → `low`, `medium`/`xhigh` → `high`).
+    pub const fn deepseek_canonical(self) -> Self {
+        match self {
+            Self::Auto => Self::Auto,
+            Self::Minimal | Self::Low => Self::Low,
+            Self::Medium | Self::High | Self::Xhigh => Self::High,
+            Self::Max => Self::Max,
         }
     }
 }
@@ -113,6 +137,119 @@ impl fmt::Display for Effort {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
+}
+
+/// Token-spend / quality trade-off profile.
+///
+/// * **Normal** (default) — keeps the configured model, thinking, context,
+///   tool-output, and step limits exactly as before.
+/// * **Economy** — saves tokens with lower reasoning, smaller tool outputs,
+///   fewer steps, and earlier auto-compaction; accepts lower quality.
+/// * **Quality** — spends more tokens on higher reasoning effort, larger tool
+///   outputs, and more steps for better results.
+///
+/// Explicit `thinking`/`effort` settings and `/think` override the profile's
+/// automatic reasoning choice; the profile still controls the other limits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TokenProfile {
+    #[default]
+    Normal,
+    Economy,
+    Quality,
+}
+
+impl TokenProfile {
+    pub fn parse(value: &str) -> Result<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "normal" | "default" | "balanced" | "off" | "current" => Ok(Self::Normal),
+            "economy" | "eco" | "save" | "saving" | "tokens" | "low" | "frugal" => {
+                Ok(Self::Economy)
+            }
+            "quality" | "high" | "max" | "best" | "performance" | "more" => Ok(Self::Quality),
+            other => Err(AsterError::config(format!(
+                "invalid profile '{other}' (expected normal, economy, or quality)"
+            ))),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Economy => "economy",
+            Self::Quality => "quality",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Normal => "NORMAL",
+            Self::Economy => "SAVE TOKENS",
+            Self::Quality => "HIGH QUALITY",
+        }
+    }
+
+    /// Badge shown in the UI. `None` for the default profile so the interface
+    /// stays uncluttered in normal mode.
+    pub const fn badge(self) -> Option<&'static str> {
+        match self {
+            Self::Normal => None,
+            Self::Economy => Some("SAVE TOKENS"),
+            Self::Quality => Some("HIGH QUALITY"),
+        }
+    }
+
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Normal => "current behaviour; configured thinking and limits unchanged",
+            Self::Economy => {
+                "save tokens: lower thinking, earlier compaction, smaller tool output, fewer steps"
+            }
+            Self::Quality => {
+                "higher quality: higher thinking, full context, larger tool output, more steps"
+            }
+        }
+    }
+
+    pub const fn is_normal(self) -> bool {
+        matches!(self, Self::Normal)
+    }
+}
+
+impl fmt::Display for TokenProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl Serialize for TokenProfile {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for TokenProfile {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        TokenProfile::parse(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Resolved thinking request for the active provider and model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EffectiveThink {
+    /// Request-level thinking switch (used by DeepSeek; OpenCode never sends
+    /// a DeepSeek `thinking` object).
+    pub thinking: ThinkingMode,
+    /// Canonical effort after model-capability resolution; `Auto` means no
+    /// explicit effort field is sent.
+    pub effort: Effort,
+    /// Short UI / status label of what will actually be requested.
+    pub label: &'static str,
 }
 
 /// Interaction mode.
@@ -274,6 +411,7 @@ pub struct Config {
     pub opencode_base_url: String,
     pub thinking: ThinkingMode,
     pub effort: Effort,
+    pub profile: TokenProfile,
     pub mode: Mode,
     pub theme: String,
     pub show_reasoning: bool,
@@ -299,6 +437,7 @@ impl Default for Config {
             opencode_base_url: String::new(),
             thinking: ThinkingMode::Auto,
             effort: Effort::Auto,
+            profile: TokenProfile::Normal,
             mode: Mode::Build,
             theme: crate::theme::DEFAULT_THEME_ID.to_owned(),
             show_reasoning: true,
@@ -588,9 +727,9 @@ impl Config {
             .max(1)
     }
 
-    /// Effective auto-compaction budget: `context_tokens` when set to a positive
-    /// value, otherwise the real model context window (1M by default).
-    pub fn context_budget(&self) -> usize {
+    /// Base context budget before profile adjustments: `context_tokens` when
+    /// set to a positive value, otherwise the real model context window.
+    pub fn base_context_budget(&self) -> usize {
         if self.context_tokens == 0 {
             self.context_window()
         } else {
@@ -598,15 +737,358 @@ impl Config {
         }
     }
 
+    /// Effective auto-compaction budget. The economy profile halves the base
+    /// budget (floored at the 8,000-token minimum) so long sessions compact
+    /// earlier and send fewer prompt tokens; normal and quality use the full
+    /// model window or explicit override.
+    pub fn context_budget(&self) -> usize {
+        let base = self.base_context_budget();
+        match self.profile {
+            TokenProfile::Economy => (base / 2).max(8_000).min(base),
+            TokenProfile::Normal | TokenProfile::Quality => base,
+        }
+    }
+
+    /// Effective per-turn step cap after profile adjustments.
+    pub fn effective_max_steps(&self) -> u32 {
+        match self.profile {
+            TokenProfile::Normal => self.max_steps,
+            TokenProfile::Economy => (self.max_steps / 2).clamp(1, 16),
+            TokenProfile::Quality => self.max_steps.saturating_mul(2).min(100),
+        }
+    }
+
+    /// Effective tool-output character cap sent back to the model.
+    pub fn effective_max_tool_output(&self) -> usize {
+        match self.profile {
+            TokenProfile::Normal => self.max_tool_output,
+            TokenProfile::Economy => self.max_tool_output.clamp(1_000, 12_000),
+            TokenProfile::Quality => self.max_tool_output.clamp(48_000, 200_000),
+        }
+    }
+
+    /// Reasoning capabilities of the active model when known. DeepSeek custom
+    /// ids use the generic DeepSeek capability set; unknown OpenCode/custom
+    /// ids return `None` so requests keep the configured effort verbatim.
+    pub fn reasoning_caps(&self) -> Option<crate::models::ReasoningCaps> {
+        if let Some(preset) = crate::models::preset(self.provider, self.opencode_plan, &self.model)
+        {
+            return Some(preset.reasoning);
+        }
+        if self.provider == ProviderKind::DeepSeek {
+            return Some(crate::models::deepseek_reasoning_caps());
+        }
+        None
+    }
+
+    /// Resolve the effective thinking request after profile defaults and
+    /// model-capability mapping. Profile defaults only apply when both
+    /// `thinking` and `effort` are `auto`; explicit `/think` (or config)
+    /// settings take precedence.
+    pub fn effective_think(&self) -> EffectiveThink {
+        let caps = self.reasoning_caps();
+        let fully_auto = self.thinking == ThinkingMode::Auto && self.effort == Effort::Auto;
+        let mut want_off = self.thinking == ThinkingMode::Off;
+        let want_on = self.thinking == ThinkingMode::On && self.effort == Effort::Auto;
+        let mut want_effort = if want_off || want_on {
+            None
+        } else if self.effort != Effort::Auto {
+            Some(self.effort)
+        } else {
+            None
+        };
+
+        if fully_auto {
+            match self.profile {
+                TokenProfile::Normal => {}
+                TokenProfile::Economy => {
+                    if let Some(caps) = caps {
+                        if caps.supports_off() {
+                            want_off = true;
+                        } else if let Some(lowest) = caps
+                            .positive_efforts()
+                            .filter_map(Effort::from_level_name)
+                            .min()
+                        {
+                            want_effort = Some(lowest);
+                        }
+                    }
+                }
+                TokenProfile::Quality => {
+                    if let Some(caps) = caps {
+                        if let Some(highest) = caps
+                            .positive_efforts()
+                            .filter_map(Effort::from_level_name)
+                            .max()
+                        {
+                            want_effort = Some(highest);
+                        }
+                    }
+                }
+            }
+        }
+
+        if self.provider == ProviderKind::DeepSeek {
+            if want_off {
+                return EffectiveThink {
+                    thinking: ThinkingMode::Off,
+                    effort: Effort::Auto,
+                    label: "off",
+                };
+            }
+            if let Some(effort) = want_effort {
+                let canonical = effort.deepseek_canonical();
+                return EffectiveThink {
+                    thinking: ThinkingMode::On,
+                    effort: canonical,
+                    label: canonical.as_str(),
+                };
+            }
+            if want_on {
+                return EffectiveThink {
+                    thinking: ThinkingMode::On,
+                    effort: Effort::Auto,
+                    label: "on",
+                };
+            }
+            return EffectiveThink {
+                thinking: ThinkingMode::Auto,
+                effort: Effort::Auto,
+                label: "auto",
+            };
+        }
+
+        match caps {
+            Some(caps) => {
+                if want_off {
+                    if caps.supports_off() {
+                        return EffectiveThink {
+                            thinking: ThinkingMode::Off,
+                            effort: Effort::Auto,
+                            label: "off",
+                        };
+                    }
+                    return EffectiveThink {
+                        thinking: ThinkingMode::Auto,
+                        effort: Effort::Auto,
+                        label: default_on_label(caps),
+                    };
+                }
+                if let Some(effort) = want_effort {
+                    if let Some(resolved) = resolve_supported_effort(caps, effort) {
+                        return EffectiveThink {
+                            thinking: ThinkingMode::Auto,
+                            effort: resolved,
+                            label: resolved.as_str(),
+                        };
+                    }
+                    return EffectiveThink {
+                        thinking: ThinkingMode::Auto,
+                        effort: Effort::Auto,
+                        label: default_on_label(caps),
+                    };
+                }
+                if want_on {
+                    return EffectiveThink {
+                        thinking: ThinkingMode::On,
+                        effort: Effort::Auto,
+                        label: "on",
+                    };
+                }
+                EffectiveThink {
+                    thinking: ThinkingMode::Auto,
+                    effort: Effort::Auto,
+                    label: default_on_label(caps),
+                }
+            }
+            None => {
+                if want_off {
+                    EffectiveThink {
+                        thinking: ThinkingMode::Off,
+                        effort: Effort::Auto,
+                        label: "off",
+                    }
+                } else if let Some(effort) = want_effort {
+                    EffectiveThink {
+                        thinking: ThinkingMode::On,
+                        effort,
+                        label: effort.as_str(),
+                    }
+                } else if want_on {
+                    EffectiveThink {
+                        thinking: ThinkingMode::On,
+                        effort: Effort::Auto,
+                        label: "on",
+                    }
+                } else {
+                    EffectiveThink {
+                        thinking: ThinkingMode::Auto,
+                        effort: Effort::Auto,
+                        label: "auto",
+                    }
+                }
+            }
+        }
+    }
+
+    /// Short label of the effective thinking strength shown in the UI.
+    pub fn think_display_label(&self) -> &'static str {
+        self.effective_think().label
+    }
+
+    /// Label of the explicitly configured thinking setting.
+    pub fn configured_think_label(&self) -> &'static str {
+        if self.effort != Effort::Auto {
+            self.effort.as_str()
+        } else {
+            self.thinking.as_str()
+        }
+    }
+
+    /// Supported thinking levels for the active model, in display order.
+    pub fn supported_think_levels(&self) -> Vec<&'static str> {
+        match self.reasoning_caps() {
+            None => vec![
+                "auto", "off", "minimal", "low", "medium", "high", "xhigh", "max",
+            ],
+            Some(caps) => {
+                if !caps.supported {
+                    return vec!["off"];
+                }
+                let mut levels = vec!["auto"];
+                if caps.supports_off() {
+                    levels.push("off");
+                }
+                for effort in caps.efforts {
+                    if *effort != "none" && !levels.contains(effort) {
+                        levels.push(effort);
+                    }
+                }
+                levels
+            }
+        }
+    }
+
+    /// Human-readable supported thinking summary for the active model.
+    pub fn think_supported_summary(&self) -> String {
+        match self.reasoning_caps() {
+            Some(caps) if caps.supported => caps.think_summary(),
+            Some(_) => "off (no reasoning)".to_owned(),
+            None => "auto/off/minimal/low/medium/high/xhigh/max".to_owned(),
+        }
+    }
+
+    /// Model-specific default effort note for `/think` and `/status`.
+    pub fn think_default_note(&self) -> Option<String> {
+        let caps = self.reasoning_caps()?;
+        if !caps.supported {
+            return Some("this model does not expose reasoning".to_owned());
+        }
+        if caps.positive_efforts().next().is_none() && !caps.supports_off() {
+            return Some("reasoning is always on and has no adjustable levels".to_owned());
+        }
+        caps.default_effort
+            .map(|effort| format!("model default: {effort}"))
+            .or_else(|| Some("model default: provider-selected".to_owned()))
+    }
+
+    /// Set the thinking setting via its user-facing level name. Returns an
+    /// optional note when a compatibility alias was mapped (for example
+    /// DeepSeek maps `medium` to `high`).
+    pub fn set_think(&mut self, raw: &str) -> Result<Option<String>> {
+        let value = raw.trim().to_ascii_lowercase();
+        if value.is_empty() {
+            return Err(AsterError::config(
+                "missing thinking level (use auto, off, or a supported level)",
+            ));
+        }
+        let caps = self.reasoning_caps();
+        let supported = self.think_supported_summary();
+        match value.as_str() {
+            "auto" | "default" => {
+                self.thinking = ThinkingMode::Auto;
+                self.effort = Effort::Auto;
+                return Ok(None);
+            }
+            "off" | "none" | "disabled" => {
+                if let Some(caps) = caps {
+                    if !caps.supports_off() {
+                        return Err(AsterError::config(format!(
+                            "thinking off is not available for {} (supported: {supported})",
+                            self.model
+                        )));
+                    }
+                }
+                self.thinking = ThinkingMode::Off;
+                self.effort = Effort::Auto;
+                return Ok(None);
+            }
+            _ => {}
+        }
+        let requested = Effort::parse(&value)?;
+        if requested == Effort::Auto {
+            self.thinking = ThinkingMode::Auto;
+            self.effort = Effort::Auto;
+            return Ok(None);
+        }
+        if self.provider == ProviderKind::DeepSeek {
+            let canonical = requested.deepseek_canonical();
+            self.thinking = ThinkingMode::On;
+            self.effort = canonical;
+            return Ok((canonical != requested).then(|| {
+                format!(
+                    "{} maps to {} on DeepSeek",
+                    requested.as_str(),
+                    canonical.as_str()
+                )
+            }));
+        }
+        match caps {
+            None => {
+                self.thinking = ThinkingMode::On;
+                self.effort = requested;
+                Ok(None)
+            }
+            Some(caps) => {
+                if !caps.supported || caps.positive_efforts().next().is_none() {
+                    return Err(AsterError::config(format!(
+                        "no adjustable thinking levels for {} (supported: {supported})",
+                        self.model
+                    )));
+                }
+                if !caps.supports_effort(requested.as_str()) {
+                    return Err(AsterError::config(format!(
+                        "cannot set think '{}' for {} (supported: {supported})",
+                        requested.as_str(),
+                        self.model
+                    )));
+                }
+                self.thinking = ThinkingMode::On;
+                self.effort = requested;
+                Ok(None)
+            }
+        }
+    }
+
+    /// Request/reply headroom kept below an automatic-mode context budget:
+    /// 50k tokens for 1M+ budgets, capped at 10% for smaller windows.
+    pub fn automatic_headroom(&self) -> usize {
+        let budget = self.context_budget();
+        50_000.min(budget / 10)
+    }
+
     /// Effective context level at which automatic compaction runs.
     ///
     /// With the automatic 1M window this is ~950k tokens (50k headroom for the
-    /// current request and reply). With an explicit smaller `context_tokens`
-    /// override it is 95% of that budget.
+    /// current request and reply); smaller model windows keep a 10% headroom.
+    /// The economy profile halves the budget first (450k trigger for a 1M
+    /// window). With an explicit `context_tokens` override it is 95% of the
+    /// effective budget.
     pub fn compaction_threshold(&self) -> usize {
         let budget = self.context_budget();
         if self.context_tokens == 0 {
-            budget.saturating_sub(50_000).max(budget / 2)
+            let headroom = self.automatic_headroom();
+            budget.saturating_sub(headroom).max(budget / 2)
         } else {
             (budget * 95 / 100).max(1)
         }
@@ -659,6 +1141,7 @@ impl Config {
             }
             "thinking" => self.thinking = ThinkingMode::parse(value)?,
             "effort" => self.effort = Effort::parse(value)?,
+            "profile" | "token_profile" => self.profile = TokenProfile::parse(value)?,
             "mode" => self.mode = Mode::parse(value)?,
             "theme" => {
                 let Some(id) = crate::theme::canonical_theme_id(value) else {
@@ -687,7 +1170,7 @@ impl Config {
             "truecolor" => self.truecolor = ColorMode::parse(value)?,
             other => {
                 return Err(AsterError::config(format!(
-                    "unknown setting '{other}' (known: provider, model, opencode_plan, deepseek_base_url, opencode_base_url, thinking, effort, mode, theme, show_reasoning, max_steps, max_retries, command_timeout_secs, context_tokens, max_tool_output, max_tokens, sandbox, mouse, truecolor)"
+                    "unknown setting '{other}' (known: provider, model, opencode_plan, deepseek_base_url, opencode_base_url, thinking, effort, profile, mode, theme, show_reasoning, max_steps, max_retries, command_timeout_secs, context_tokens, max_tool_output, max_tokens, sandbox, mouse, truecolor)"
                 )));
             }
         }
@@ -714,6 +1197,9 @@ impl Config {
         }
         if let Some(effort) = overrides.effort {
             self.effort = effort;
+        }
+        if let Some(profile) = overrides.profile {
+            self.profile = profile;
         }
         if let Some(mode) = overrides.mode {
             self.mode = mode;
@@ -759,6 +1245,37 @@ fn parse_u32(value: &str, name: &str) -> Result<u32> {
         .map_err(|_| AsterError::config(format!("{name} must be a non-negative integer")))
 }
 
+fn default_on_label(caps: crate::models::ReasoningCaps) -> &'static str {
+    if !caps.supported {
+        return "off";
+    }
+    if !caps.supports_off() && caps.positive_efforts().next().is_none() {
+        "on"
+    } else {
+        "auto"
+    }
+}
+
+fn resolve_supported_effort(
+    caps: crate::models::ReasoningCaps,
+    requested: Effort,
+) -> Option<Effort> {
+    let levels: Vec<Effort> = caps
+        .positive_efforts()
+        .filter_map(Effort::from_level_name)
+        .collect();
+    if levels.is_empty() {
+        return None;
+    }
+    if levels.contains(&requested) {
+        return Some(requested);
+    }
+    let target = requested as i16;
+    levels
+        .into_iter()
+        .min_by_key(|effort| ((*effort as i16 - target).abs(), *effort as i16))
+}
+
 fn parse_u64(value: &str, name: &str) -> Result<u64> {
     value
         .trim()
@@ -775,6 +1292,7 @@ pub struct CliOverrides {
     pub base_url: Option<String>,
     pub thinking: Option<ThinkingMode>,
     pub effort: Option<Effort>,
+    pub profile: Option<TokenProfile>,
     pub mode: Option<Mode>,
 }
 
@@ -985,6 +1503,13 @@ mod tests {
         assert_eq!(config.model, "kimi-k3");
         assert_eq!(config.opencode_plan, OpenCodePlan::Payg);
         assert_eq!(config.opencode_base_url, "http://127.0.0.1:9999/v1");
+
+        let overrides = CliOverrides {
+            profile: Some(TokenProfile::Quality),
+            ..CliOverrides::default()
+        };
+        config.apply_overrides(&overrides).unwrap();
+        assert_eq!(config.profile, TokenProfile::Quality);
     }
 
     #[test]
@@ -994,5 +1519,229 @@ mod tests {
         let paths = with_env_var("ASTER_HOME", Some(root), Paths::discover);
         assert_eq!(paths.config_file, dir.path().join("config.toml"));
         assert_eq!(paths.sessions_dir, dir.path().join("sessions"));
+    }
+
+    #[test]
+    fn token_profiles_adjust_limits_and_expose_only_non_normal_badges() {
+        let mut config = Config::default();
+        assert_eq!(config.profile, TokenProfile::Normal);
+        assert_eq!(config.profile.badge(), None);
+        assert_eq!(config.context_budget(), 1_000_000);
+        assert_eq!(config.compaction_threshold(), 950_000);
+        assert_eq!(config.effective_max_steps(), 32);
+        assert_eq!(config.effective_max_tool_output(), 24_000);
+        assert_eq!(config.think_display_label(), "auto");
+        assert_eq!(
+            config.supported_think_levels(),
+            vec!["auto", "low", "high", "max"]
+        );
+
+        config.profile = TokenProfile::Economy;
+        assert_eq!(config.profile.badge(), Some("SAVE TOKENS"));
+        assert_eq!(config.context_budget(), 500_000);
+        assert_eq!(config.compaction_threshold(), 450_000);
+        assert_eq!(config.effective_max_steps(), 16);
+        assert_eq!(config.effective_max_tool_output(), 12_000);
+        assert_eq!(config.think_display_label(), "low");
+
+        config.profile = TokenProfile::Quality;
+        assert_eq!(config.profile.badge(), Some("HIGH QUALITY"));
+        assert_eq!(config.context_budget(), 1_000_000);
+        assert_eq!(config.compaction_threshold(), 950_000);
+        assert_eq!(config.effective_max_steps(), 64);
+        assert_eq!(config.effective_max_tool_output(), 48_000);
+        assert_eq!(config.think_display_label(), "max");
+
+        // Explicit context budgets are halved by economy, kept by normal/quality.
+        config.context_tokens = 64_000;
+        config.profile = TokenProfile::Economy;
+        assert_eq!(config.context_budget(), 32_000);
+        assert_eq!(config.compaction_threshold(), 30_400);
+        config.profile = TokenProfile::Normal;
+        assert_eq!(config.context_budget(), 64_000);
+        assert_eq!(config.compaction_threshold(), 60_800);
+
+        // Smaller model windows keep 10% headroom instead of 50k.
+        let mut free = Config {
+            provider: ProviderKind::OpenCode,
+            opencode_plan: OpenCodePlan::Payg,
+            model: "deepseek-v4.1-flash-free".to_owned(),
+            ..Config::default()
+        };
+        assert_eq!(free.context_window(), 200_000);
+        assert_eq!(free.context_budget(), 200_000);
+        assert_eq!(free.compaction_threshold(), 180_000);
+        free.profile = TokenProfile::Economy;
+        assert_eq!(free.context_budget(), 100_000);
+        assert_eq!(free.compaction_threshold(), 90_000);
+
+        // Aliases and the config key.
+        assert_eq!(TokenProfile::parse("eco").unwrap(), TokenProfile::Economy);
+        assert_eq!(
+            TokenProfile::parse("balanced").unwrap(),
+            TokenProfile::Normal
+        );
+        assert_eq!(TokenProfile::parse("best").unwrap(), TokenProfile::Quality);
+        let mut config = Config::default();
+        config.set("profile", "economy").unwrap();
+        assert_eq!(config.profile, TokenProfile::Economy);
+        assert!(Config::default()
+            .to_commented_toml()
+            .contains("profile = \"normal\""));
+    }
+
+    #[test]
+    fn effective_thinking_respects_profiles_explicit_settings_and_model_caps() {
+        // Default GLM-5.3: automatic thinking, low/high/max levels, no off.
+        let mut config = Config::default();
+        assert_eq!(config.effective_think().label, "auto");
+        assert_eq!(config.effective_think().thinking, ThinkingMode::Auto);
+        assert!(config.set_think("off").is_err());
+        assert!(config.set_think("medium").is_err());
+        let error = config.set_think("medium").unwrap_err().to_string();
+        assert!(error.contains("auto/low/high/max"), "{error}");
+        config.set_think("high").unwrap();
+        assert_eq!(config.thinking, ThinkingMode::On);
+        assert_eq!(config.effort, Effort::High);
+        assert_eq!(config.think_display_label(), "high");
+        // Explicit thinking overrides the profile's automatic choice, while
+        // the profile still controls the other limits.
+        config.profile = TokenProfile::Economy;
+        assert_eq!(config.think_display_label(), "high");
+        assert_eq!(config.effective_max_steps(), 16);
+        config.set_think("auto").unwrap();
+        assert_eq!(config.think_display_label(), "low");
+
+        // DeepSeek official models: profile auto picks off/max; aliases map to
+        // low/high/max.
+        let mut config = Config {
+            provider: ProviderKind::DeepSeek,
+            model: "deepseek-flash".to_owned(),
+            ..Config::default()
+        };
+        assert_eq!(config.think_display_label(), "auto");
+        let note = config.set_think("medium").unwrap().unwrap();
+        assert!(note.contains("maps to high"), "{note}");
+        assert_eq!(config.thinking, ThinkingMode::On);
+        assert_eq!(config.effort, Effort::High);
+        assert_eq!(config.think_display_label(), "high");
+        config.set_think("minimal").unwrap();
+        assert_eq!(config.effort, Effort::Low);
+        config.set_think("off").unwrap();
+        assert_eq!(config.thinking, ThinkingMode::Off);
+        assert_eq!(config.think_display_label(), "off");
+        config.set_think("auto").unwrap();
+        config.profile = TokenProfile::Economy;
+        assert_eq!(config.effective_think().thinking, ThinkingMode::Off);
+        assert_eq!(config.think_display_label(), "off");
+        config.profile = TokenProfile::Quality;
+        assert_eq!(config.effective_think().thinking, ThinkingMode::On);
+        assert_eq!(config.effective_think().effort, Effort::Max);
+        assert_eq!(config.think_display_label(), "max");
+
+        // Free OpenCode model: toggle + low/high/max, on pay-as-you-go.
+        let mut config = Config {
+            provider: ProviderKind::OpenCode,
+            opencode_plan: OpenCodePlan::Payg,
+            model: "deepseek-v4.1-flash-free".to_owned(),
+            ..Config::default()
+        };
+        assert_eq!(
+            config.supported_think_levels(),
+            vec!["auto", "off", "low", "high", "max"]
+        );
+        config.profile = TokenProfile::Economy;
+        assert_eq!(config.effective_think().thinking, ThinkingMode::Off);
+        assert_eq!(config.think_display_label(), "off");
+        config.profile = TokenProfile::Quality;
+        assert_eq!(config.effective_think().effort, Effort::Max);
+        assert_eq!(config.think_display_label(), "max");
+        config.profile = TokenProfile::Normal;
+        config.set_think("off").unwrap();
+        assert_eq!(config.thinking, ThinkingMode::Off);
+        config.set_think("high").unwrap();
+        assert_eq!(config.effort, Effort::High);
+        assert!(config
+            .set_think("medium")
+            .unwrap_err()
+            .to_string()
+            .contains("auto/off/low/high/max"));
+
+        // Toggle-only model: auto/off only.
+        let mut config = Config {
+            provider: ProviderKind::OpenCode,
+            opencode_plan: OpenCodePlan::Payg,
+            model: "minimax-m3".to_owned(),
+            ..Config::default()
+        };
+        assert_eq!(config.supported_think_levels(), vec!["auto", "off"]);
+        assert!(config
+            .set_think("low")
+            .unwrap_err()
+            .to_string()
+            .contains("no adjustable thinking levels"));
+        config.set_think("off").unwrap();
+        config.set_think("auto").unwrap();
+        config.profile = TokenProfile::Economy;
+        assert_eq!(config.think_display_label(), "off");
+        config.profile = TokenProfile::Quality;
+        assert_eq!(config.think_display_label(), "auto");
+
+        // Fixed-reasoning model: only auto is accepted and the effective label
+        // is "on".
+        let mut config = Config {
+            provider: ProviderKind::OpenCode,
+            opencode_plan: OpenCodePlan::Payg,
+            model: "big-pickle".to_owned(),
+            ..Config::default()
+        };
+        assert_eq!(config.supported_think_levels(), vec!["auto"]);
+        assert_eq!(config.think_supported_summary(), "auto (fixed on)");
+        assert_eq!(config.think_display_label(), "on");
+        assert!(config.set_think("off").is_err());
+        assert!(config.set_think("low").is_err());
+        config.set_think("auto").unwrap();
+        config.profile = TokenProfile::Economy;
+        assert_eq!(config.think_display_label(), "on");
+        config.profile = TokenProfile::Quality;
+        assert_eq!(config.think_display_label(), "on");
+
+        // Model default note is surfaced for models with an explicit default.
+        let config = Config {
+            provider: ProviderKind::OpenCode,
+            opencode_plan: OpenCodePlan::Go,
+            model: "kimi-k3.1-pro".to_owned(),
+            ..Config::default()
+        };
+        assert!(config
+            .think_default_note()
+            .unwrap()
+            .contains("model default: max"));
+
+        // Unknown custom OpenCode id: accept configured levels verbatim.
+        let mut config = Config {
+            provider: ProviderKind::OpenCode,
+            opencode_plan: OpenCodePlan::Payg,
+            model: "my-custom-model".to_owned(),
+            ..Config::default()
+        };
+        assert_eq!(config.think_display_label(), "auto");
+        config.set_think("minimal").unwrap();
+        assert_eq!(config.effort, Effort::Minimal);
+        assert_eq!(config.think_display_label(), "minimal");
+        config.set_think("off").unwrap();
+        assert_eq!(config.think_display_label(), "off");
+    }
+
+    #[test]
+    fn minimal_effort_parses_and_maps_for_deepseek() {
+        assert_eq!(Effort::parse("minimal").unwrap(), Effort::Minimal);
+        assert_eq!(Effort::Minimal.as_str(), "minimal");
+        assert_eq!(Effort::Minimal.deepseek_value(), Some("low"));
+        assert_eq!(Effort::Minimal.deepseek_canonical(), Effort::Low);
+        assert_eq!(Effort::parse("ultra").unwrap(), Effort::Max);
+        let error = Effort::parse("nonsense").unwrap_err().to_string();
+        assert!(error.contains("invalid effort 'nonsense'"), "{error}");
+        assert!(error.contains("minimal"), "{error}");
     }
 }

@@ -16,13 +16,15 @@ needs no Node.js, Bun, or Python runtime, and talks to two providers directly:
 It streams answers into a polished `ratatui` interface, reads and edits files,
 searches code, runs sandboxed shell commands, maintains a visible plan,
 monitors and compacts long conversations, keeps multiple sessions open in a top
-tab bar, and saves resumable or forked sessions as private files. The default
-**BUILD** mode works autonomously without permission prompts, **PLAN** mode is
-read-only, and `Tab` switches between them. The mouse wheel scrolls history and
-clicks toggle thinking, tool details, modes, sidebar sections, tabs, pickers,
-and approval buttons. Everything in the UI is defensive by default: untrusted
-model, file, and command output never reaches your terminal as raw escape
-sequences.
+tab bar, offers normal/economy/quality token profiles and model-aware thinking
+strength controls, lists OpenCode's limited-time free models with their
+supported thinking levels, and saves resumable or forked sessions as private
+files. The default **BUILD** mode works autonomously without permission prompts,
+**PLAN** mode is read-only, and `Tab` switches between them. The mouse wheel
+scrolls history and clicks toggle thinking, tool details, modes, sidebar
+sections, tabs, pickers, and approval buttons. Everything in the UI is
+defensive by default: untrusted model, file, and command output never reaches
+your terminal as raw escape sequences.
 
 ```text
  1 New session ×  2 Refactor auth ×                                              + New
@@ -67,8 +69,9 @@ Aster takes a different route, inspired by the focused Rust terminal tools of
   TLS (no OpenSSL, no system Node/Bun/Python), and automatic 256-colour theme
   conversion for Terminal.app.
 - **A complete agent**, not a chat wrapper: streaming tool-calling loop, file
-  tools, code search, planning, BUILD/PLAN modes, accurate 1M context
-  monitoring with seamless auto-compaction around 950k tokens, session tabs,
+  tools, code search, planning, BUILD/PLAN modes, token-saving/quality
+  profiles, model-aware thinking strength controls, accurate context monitoring
+  with seamless auto-compaction, OpenCode free-model reference, session tabs,
   mouse interaction, persistent/forkable sessions, themes, and a scriptable
   headless mode.
 - **Defensive engineering**: workspace confinement, symlink-escape checks,
@@ -85,6 +88,7 @@ Aster takes a different route, inspired by the focused Rust terminal tools of
 - [Providers and API details](#providers-and-api-details)
 - [Using the terminal UI](#using-the-terminal-ui)
 - [Themes](#themes)
+- [Token profiles and thinking strength](#token-profiles-and-thinking-strength)
 - [Context monitoring](#context-monitoring)
 - [One-shot runs and scripting](#one-shot-runs-and-scripting)
 - [CLI reference](#cli-reference)
@@ -151,34 +155,91 @@ Aster takes a different route, inspired by the focused Rust terminal tools of
     approval buttons.
   - On macOS Terminal, hold **Option** while dragging to select text while
     mouse reporting is active.
-- **Accurate 1M context monitoring and seamless auto-compaction**
-  - Aster uses the real model context window (1,000,000 tokens for DeepSeek and
-    OpenCode presets, and as the fallback for custom ids) as the denominator,
-    with `context_tokens = 0` meaning automatic. Legacy v0.1 configs with
+- **Token profiles: normal / economy / quality**
+  - **`normal`** (default) keeps the existing behaviour exactly: configured
+    thinking/effort, full model window, configured tool-output cap and step
+    limit. Normal mode shows **no profile badge**.
+  - **`economy`** saves tokens and accepts lower quality: automatic thinking
+    becomes `off` or the lowest supported level, the auto-compaction budget is
+    halved, tool output is capped at 12k characters, and per-turn steps are
+    halved (maximum 16). The input title shows a **`SAVE TOKENS`** badge.
+  - **`quality`** spends more tokens for higher quality: automatic thinking
+    becomes the highest supported level, the full model context budget is kept,
+    tool output is raised to at least 48k characters, and per-turn steps are
+    doubled (up to 100). The input title shows a **`HIGH QUALITY`** badge.
+  - Configure with `/profile [normal|economy|quality]` (aliases `/tokens`,
+    `/spend`), `profile = "..."` in `config.toml`, `aster config set profile
+    ...`, or `--profile` on `chat`/`run`. Explicit `/think` settings override
+    the profile's automatic thinking choice while the other limits still apply.
+- **Thinking strength display and model-aware configuration**
+  - The effective thinking strength is always shown in the input title
+    (`think auto`, `think low`, `think max`, `think off`, …) and in
+    `/status`; `/think` opens a model-aware overview and `/think <level>` sets
+    `auto`, `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max` when
+    the active model supports it.
+  - Supported levels are shown in the `/think` overlay, `/profile`, `/status`,
+    the `/free` list, every model-picker row, and `aster models`; they come
+    from the live OpenCode catalogue snapshot (for example GLM-5.3 supports
+    `auto/low/high/max`, DeepSeek V4 Pro on Go supports `auto/high/max`, and
+    toggle-only MiniMax-M3 supports `auto/off`).
+  - DeepSeek aliases map canonically (`minimal`/`low` → `low`,
+    `medium`/`high`/`xhigh` → `high`, `max` → `max`). OpenCode sends
+    `reasoning_effort` only when the model supports that level; switching to a
+    model with a narrower range clamps to the nearest supported level, and
+    fixed-reasoning models never receive invalid effort values. `none` is sent
+    only for models with a toggle or explicit `none` level.
+  - Configure via `/think`, `thinking`/`effort` in `config.toml`, `--thinking`
+    / `--effort`, or `aster config set thinking|effort ...`.
+- **OpenCode free models listed with thinking strengths**
+  - Bundled snapshot of the public OpenCode catalogue (2026-12-19): 10
+    limited-time free chat models plus the decision-only Jev 1.13 Free, each
+    with context window, supported thinking strengths, and privacy notes.
+  - View in `/free`, the model picker's **OpenCode Free** group, or
+    `aster models`; `aster models --refresh` prints live `think …` and `free`
+    markers. Selecting a free id via `/model` switches OpenCode to the
+    pay-as-you-go endpoint where those ids are listed.
+  - **Access caveat:** OpenCode documents free-tier chat models as available
+    only inside the official OpenCode client; other clients (including Aster)
+    normally receive HTTP 403/429 even with an API key. Aster refuses unsafe
+    fallbacks, reports a targeted error hint, and clearly warns about
+    limited-time promotions and models whose providers log or train on data.
+- **Accurate context monitoring and seamless auto-compaction**
+  - Aster uses each model's real context window as the denominator:
+    DeepSeek and most paid OpenCode presets are 1M, Kimi presets are 1,048,576,
+    `qwen3.8-max` is 262,144, `minimax-m3` is 512,000, `mistral-large-4` is
+    524,288, and free models range from 200k to 4.19M; custom ids fall back to
+    1M. `context_tokens = 0` means automatic; legacy v0.1 configs with
     `context_tokens = 96000` migrate automatically.
-  - Auto-compaction triggers at **950k** tokens in automatic mode (50k
-    headroom); an explicit `context_tokens` override triggers at 95% of that
-    budget while still displaying usage against the real 1M window.
+  - Automatic compaction keeps 50k headroom on 1M+ budgets (950k trigger) and
+    10% headroom on smaller windows (for example 180k on a 200k free model).
+    The economy profile halves the budget first (450k trigger on a 1M window;
+    90k on a 200k model). An explicit `context_tokens` override triggers at 95%
+    of the effective budget while still displaying usage against the real
+    window.
   - Effective usage is the provider-reported prompt baseline from the last
     reply plus estimated tokens appended since then (or a local heuristic
     before the first reply), so the meter stays accurate across tool steps and
     new messages.
   - Header meter, sidebar CONTEXT section, and `/context` detail overlay with
-    effective usage, measured baseline, component breakdown, trigger threshold,
-    and the five largest messages. Compaction summarises older turns and
-    continues the current request in the same turn; if the summary fails or is
-    not enough, old tool outputs and turns are trimmed automatically.
+    effective usage, measured baseline, component breakdown, token profile,
+    effective thinking strength, trigger threshold, and the five largest
+    messages. Compaction summarises older turns and continues the current
+    request in the same turn; if the summary fails or is not enough, old tool
+    outputs and turns are trimmed automatically.
 - **More complete agent and session commands**
   - `/new [title]`, `/fork [title]`, `/tab [n|next|prev]`, `/close`,
     `/rename <title>`, `/sessions`, `/resume <id|latest>`, `/export [path]`,
-    `/init`, `/compact`, `/context`, `/retry`, `/status`, `/diff`, and more.
+    `/init`, `/compact`, `/context`, `/profile`, `/think`, `/free`, `/retry`,
+    `/status`, `/diff`, and more.
   - CLI `aster sessions fork <id|latest> [--title TITLE]`.
 - **Polished ratatui TUI**
   - Top session tabs with hitboxes, streaming Markdown, collapsible thinking
     and tool details, tool cards with status and failure excerpts, mode-coloured
-    input frame, approval dialog (ASK mode) with clickable buttons, model picker
-    with live filtering, session picker, theme picker, help and info overlays,
-    masked API-key onboarding.
+    input frame whose title always shows effective thinking strength and (for
+    non-normal profiles only) a `SAVE TOKENS` / `HIGH QUALITY` badge, approval
+    dialog (ASK mode) with clickable buttons, model picker with live filtering
+    and thinking-strength notes, session picker, theme picker, `/think` and
+    `/free` overlays, masked API-key onboarding.
 - **Agent tools** — `read_file`, `write_file`, `edit_file`, `list_dir`,
   `find_files`, `search_text`, `run_command`, and `update_plan`.
 - **Reliability** — SSE parsing tolerant of split chunks, gateways that omit
@@ -213,8 +274,8 @@ while dragging in macOS Terminal to select text.
 Release archives and checksums are included in [`dist/`](dist):
 
 ```text
-dist/aster-v0.3.0-macos-x86_64.tar.gz     macOS 10.15+ · Intel
-dist/aster-v0.3.0-macos-aarch64.tar.gz    macOS 11+   · Apple Silicon
+dist/aster-v0.4.0-macos-x86_64.tar.gz     macOS 10.15+ · Intel
+dist/aster-v0.4.0-macos-aarch64.tar.gz    macOS 11+   · Apple Silicon
 dist/SHA256SUMS
 ```
 
@@ -246,7 +307,7 @@ Manual installation works too:
 ```sh
 cd dist
 shasum -a 256 -c SHA256SUMS
-tar -xzf aster-v0.3.0-macos-x86_64.tar.gz
+tar -xzf aster-v0.4.0-macos-x86_64.tar.gz
 mkdir -p ~/.local/bin && mv aster ~/.local/bin/aster
 aster --version
 ```
@@ -350,10 +411,13 @@ Inside the TUI, type a request and press `Enter`. Example prompts:
 Aster starts in **BUILD** mode: it edits files and runs sandboxed commands
 without interrupting you. Press `Tab` at any time to switch to **PLAN**
 (read-only planning), and `Tab` again to return to BUILD. Type `/` to see the
-command palette, `/theme` to change colours, and `/context` to inspect accurate
-1M context usage. `Ctrl+T`, `/new`, or clicking `+ New` opens another session
-tab; click a tab or use `Ctrl+N`/`Ctrl+P` to switch. The mouse wheel scrolls the
-transcript, and clicking thinking labels or tool rows folds details.
+command palette, `/theme` to change colours, `/context` to inspect accurate
+context usage, `/profile economy` or `/profile quality` to trade tokens for
+quality, `/think` to inspect or set the model's thinking strength, and `/free`
+to list OpenCode's limited-time free models. `Ctrl+T`, `/new`, or clicking
+`+ New` opens another session tab; click a tab or use `Ctrl+N`/`Ctrl+P` to
+switch. The mouse wheel scrolls the transcript, and clicking thinking labels or
+tool rows folds details.
 
 ## Providers and API details
 
@@ -374,7 +438,11 @@ transcript, and clicking thinking labels or tool rows folds details.
 - Request extensions:
   - `thinking: {"type": "enabled" | "disabled"}` when `thinking` is `on`/`off`;
     omitted when `auto`.
-  - `reasoning_effort`: `low`, `high`, or `max`. `medium`/`xhigh` map to `high`.
+  - `reasoning_effort`: `low`, `high`, or `max` (DeepSeek default `high`;
+    `minimal`/`low` map to `low`, `medium`/`high`/`xhigh` map to `high`, and
+    `max`/`ultra` map to `max`). `/think` accepts the supported levels and
+    reports the mapping. `thinking` and `effort` are resolved through the
+    active token profile only when both are `auto`.
   - `stream: true` with `stream_options.include_usage: true`.
 - **Reasoning replay:** every assistant message sent back to DeepSeek carries
   `reasoning_content` (an empty string when the model produced none). This
@@ -403,15 +471,41 @@ transcript, and clicking thinking labels or tool rows folds details.
 - Model list endpoint: `…/v1/models` under the same root. `aster models
   --refresh` calls it (a key is optional for the public catalogue; paid models
   still need a paid or Go key).
-- Free-tier OpenCode models are only usable from inside OpenCode itself and
-  return HTTP 403 to other clients; they are intentionally not listed.
 - OpenCode plans and catalogues change. Bundled presets are a curated snapshot
   of coding models that speak Chat Completions natively; use `/model <id>` or
   `aster config set model <id>` for any other model your plan allows.
 - Usage chunks with `cost`, `opencode.billing_source`, and `opencode.allowance`
   are parsed and shown in the sidebar and `/status`.
-- `thinking` is never sent to OpenCode; `effort` is passed as
-  `reasoning_effort` only when not `auto`.
+- `thinking` is never sent to OpenCode. `reasoning_effort` is sent only when
+  the model's capability metadata supports the resolved level (or `none` for
+  models with a toggle/`none` level); it is never sent as an unsupported level.
+- **OpenCode free models (snapshot 2026-12-19):** the public catalogue
+  currently lists the limited-time free models below. Aster shows them in
+  `/free`, in the model picker under **OpenCode Free**, and in `aster models`;
+  `/model` selects them on the pay-as-you-go endpoint. OpenCode's docs state
+  that free-tier chat models are available only inside the official OpenCode
+  client and other clients normally receive HTTP 403/429 even with an API key —
+  if refused, choose a paid or Go model. Some free promotions log or train on
+  requests (see notes), so avoid confidential data with those models.
+
+  | Model | ID | Context | Supported thinking | Notes |
+  | --- | --- | --- | --- | --- |
+  | Big Pickle | `big-pickle` | 200k | fixed on (`auto` only) | stealth · data may improve model |
+  | MiMo-V2.6-Flash Free | `mimo-v2.6-flash-free` | 200k | fixed on (`auto` only) | feedback promo |
+  | DeepSeek V4.1 Flash Free | `deepseek-v4.1-flash-free` | 200k | `auto/off/low/high/max` | zero-retention |
+  | Iceman Free | `iceman-free` | 262k | fixed on (`auto` only) | stealth · data used to improve |
+  | Nemotron 3.5 Super VL Free | `nemotron-3.5-super-vl-free` | 1M | `auto/off/minimal/low/medium/high/xhigh` | NVIDIA trial logging |
+  | Nemotron 3.5 Lightning Free | `nemotron-3.5-lightning-free` | 262k | fixed on (`auto` only) | NVIDIA trial logging |
+  | Hy4 flash Free | `hy4-flash-free` | 1M | `auto/off/high` | zero-retention |
+  | SubQ Savant 1.4 Free | `subq-savant-1.4-free` | 4.19M | `auto/low/high/max` (default high) | beta · daily limit · retained for misuse review |
+  | Muse Ember 1.1 Free | `muse-ember-1.1-free` | 1M | `auto/minimal/low/medium/high/xhigh/max` | region-limited · 30d retention · not used for training |
+  | Flint 1.1 Free | `flint-v1.1-free` | 262k | fixed on (`auto` only) | data may improve model |
+  | Jev 1.13 Free | `jev-1.13-free` | 64k | no reasoning | decision (System One) API only; not usable for chat/tools |
+
+  `aster models --refresh` reads the live catalogue and prints each model's
+  current `think …` summary and `free` marker; official docs occasionally list
+  additional region-gated promos (for example Tidepool Alpha Free) that the
+  public catalogue may not return from your region.
 
 ### Endpoint safety
 
@@ -431,21 +525,25 @@ Run `aster` or `aster chat`. Main areas:
   tabs keep their own session, transcript, scroll position, and input draft.
 - **Header** — provider · model, mode badge (`BUILD` / `PLAN` / `ASK`),
   workspace, last cost (or tokens), and the live context meter
-  (`bar · percent · used/1M window`).
+  (`bar · percent · used/context window`; free and smaller-window models show
+  their real window such as `200k` or `262k`).
 - **Transcript** — user messages, streamed agent Markdown, collapsible
   reasoning (`thinking`), tool cards with clickable detail rows, notices, and
   errors.
 - **Sidebar** — visible at 104+ columns when the main area has 19+ rows (about
-  25+ terminal rows): `PLAN`, `CHANGES`, `CONTEXT` (bar, used/1M window,
+  25+ terminal rows): `PLAN`, `CHANGES`, `CONTEXT` (bar, used/real window,
   provider-reported `last reply actual`), and `USAGE` (requests, tokens, cache,
   reasoning, cost). Toggle with `Ctrl+B`; click a section header to open its
   overlay.
 - **Command palette** — opens above the input while typing `/`; shows matching
   commands, argument hints, and descriptions. Clicking a row runs it.
 - **Input** — multi-line editor with grapheme-aware cursor movement, bracketed
-  paste, wrapping, history, and a mode-coloured frame titled with the active
-  mode and its meaning (`BUILD · auto tools · sandboxed`, `PLAN · read-only
-  planning`, or `ASK · ask before changes`). Clicking the title toggles mode.
+  paste, wrapping, history, and a mode-coloured frame whose title always shows
+  the effective thinking strength (`think auto`, `think low`, `think max`, …)
+  alongside the mode meaning. When a non-normal token profile is active the
+  title also shows **`SAVE TOKENS`** (economy, warning colour) or
+  **`HIGH QUALITY`** (quality, accent colour); normal mode shows no profile
+  badge. Clicking the title toggles BUILD/PLAN.
 - **Footer** — contextual hints, spinner with elapsed time, transient toasts,
   or a scrolled indicator.
 
@@ -515,13 +613,16 @@ while keeping your text; a second `Esc` clears the input.
 | Command | Description |
 | --- | --- |
 | `/help` | Full help overlay |
-| `/model [id]` | Pick a model (DeepSeek, OpenCode Go, OpenCode pay-as-you-go) or set an id |
+| `/model [id]` | Pick a model (DeepSeek, OpenCode Go, OpenCode pay-as-you-go, OpenCode Free) or set an id |
 | `/provider [deepseek\|opencode] [go\|payg]` | Switch provider or OpenCode plan (no args opens the model picker) |
 | `/theme [name]` | Open the theme picker with live preview, or switch by name/id |
 | `/mode [build\|plan\|ask]` | Show or set the mode (`Tab` toggles BUILD/PLAN) |
 | `/plan` · `/build` | Switch directly to PLAN or BUILD |
-| `/context` | Open the accurate 1M context monitor (effective usage, baseline, breakdown, 950k threshold, largest messages) |
+| `/profile [normal\|economy\|quality]` | Show the token-profile guide/effective limits, or set normal (default, no badge), economy (save tokens, `SAVE TOKENS` badge), or quality (higher quality, `HIGH QUALITY` badge); aliases `/tokens`, `/spend` |
+| `/think [auto\|off\|minimal\|low\|medium\|high\|xhigh\|max]` | Show configured/effective thinking strength, model default, and supported levels, or set a supported level for the active model; aliases `/thinking`, `/effort` |
+| `/context` | Open the accurate context monitor (effective usage, real window, baseline, breakdown, profile-aware threshold, largest messages) |
 | `/compact` | Summarise earlier turns to free context |
+| `/free` | List OpenCode's free models with context windows, supported thinking strengths, access caveats, and privacy notes |
 | `/new [title]` | Start a fresh session in a new tab |
 | `/fork [title]` | Branch this conversation into a new session with a fresh id and open it in a new tab |
 | `/tab [n\|next\|prev]` | Show tab status or switch to a tab by number / relative direction |
@@ -538,7 +639,8 @@ while keeping your text; a second `Esc` clears the input.
 | `/connect` | Enter and store an API key (masked, mode `0600`) |
 | `/quit` | Exit |
 
-Aliases: `/models` → `/model`, `/clear` → `/new`, `/auth` or `/login` →
+Aliases: `/models` → `/model`, `/clear` → `/new`, `/tokens` or `/spend` →
+`/profile`, `/thinking` or `/effort` → `/think`, `/auth` or `/login` →
 `/connect`, `/exit` or `/q` → `/quit`, `/?` → `/help`.
 
 ### Modes
@@ -582,19 +684,86 @@ automatically to xterm 256-colour palettes when truecolor is unavailable:
   force a mode; `NO_COLOR` forces monochrome modifiers while keeping the
   selected theme id.
 
+## Token profiles and thinking strength
+
+### Token profiles
+
+A token profile is a one-command trade-off between token spend and model
+quality. It never weakens Aster's safety boundaries: workspace confinement,
+BUILD/PLAN/ASK gates, command policy, secret scrubbing, and Seatbelt behave
+identically in every profile.
+
+| Profile | Badge in UI | Automatic thinking | Context budget (1M model) | Tool output | Max steps (default 32) |
+| --- | --- | --- | --- | --- | --- |
+| **normal** (default) | none shown | configured `thinking`/`effort` (default `auto`) | full window, 950k trigger | configured cap (24k default) | configured (32 default) |
+| **economy** | `SAVE TOKENS` | `off` if supported, else lowest level | 50% (500k, 450k trigger) | capped at 12k chars | halved, max 16 |
+| **quality** | `HIGH QUALITY` | highest supported level | full window, 950k trigger | at least 48k chars | doubled, max 100 |
+
+- Configure with `/profile normal|economy|quality` (aliases `/tokens`,
+  `/spend`), `profile = "normal"` in `config.toml`, `aster config set profile
+  economy`, or `--profile economy` on `aster chat` / `aster run`.
+- `/profile` with no argument opens an overlay explaining all three profiles
+  and showing the effective limits right now (including the actual budget for
+  smaller-window or free models; for example a 200k model gets a 100k budget /
+  90k trigger in economy).
+- The profile badge appears **only** for economy and quality, in the input
+  frame title; normal mode shows no profile badge so the default interface is
+  unchanged. The effective thinking label is always shown next to it.
+- Profile defaults apply to thinking only while `thinking` and `effort` are
+  both `auto`; an explicit `/think <level>` or config setting overrides the
+  thinking choice while the other limits (context budget, tool output, steps)
+  still follow the active profile.
+
+### Thinking strength
+
+- The input title always shows the effective thinking strength (`think auto`,
+  `think off`, `think low`, `think high`, `think max`, …). `/status`, `/think`,
+  `/context`, `/profile`, and the model picker show the configured setting,
+  effective level, and supported levels.
+- `/think` (aliases `/thinking`, `/effort`) with no argument opens a
+  model-aware overlay with the model default and supported levels; `/think
+  <level>` accepts `auto`, `off`, `minimal`, `low`, `medium`, `high`, `xhigh`,
+  or `max` only when the active model supports it, and gives an actionable
+  error listing the supported levels otherwise.
+- **DeepSeek** models support `auto`, `off`, `low`, `high`, `max`; compatibility
+  aliases are mapped canonically (`minimal`/`low` → `low`, `medium`/`high`/
+  `xhigh` → `high`, `max` → `max`). Chat requests send `thinking` (`enabled` /
+  `disabled`) and `reasoning_effort` (`low` / `high` / `max`).
+- **OpenCode** capability metadata comes from the catalogue snapshot:
+  - `auto` sends no `reasoning_effort` (provider/model default).
+  - `off` sends `reasoning_effort: "none"` only for models with a toggle or an
+    explicit `none` level (for example `deepseek-v4.1-flash-free`, `hy4-flash-free`,
+    `qwen3.8-max`, `minimax-m3`, `deepseek-v4.1-flash` on pay-as-you-go).
+  - Explicit levels are sent only when listed in the model's capabilities. If
+    you change to a model with a different range, an unsupported setting maps
+    to the nearest supported level (ties prefer the lower-effort level);
+    models with fixed reasoning never receive invalid effort values.
+  - `/think on` is not needed; legacy `thinking = "on"` with `effort = "auto"`
+    remains supported and displayed as `think on`.
+- `/model` picker rows start with `think <supported levels>` and `/free` lists
+  every free model's levels; `aster models` prints a `think:` column and
+  `aster models --refresh` parses live `capabilities.reasoning` metadata.
+- Settings persist as `thinking` and `effort` in `config.toml`; CLI flags
+  `--thinking`, `--effort`, and `--profile` still work for one-off runs.
+
 ## Context monitoring
 
-- **Real window, automatic budget.** DeepSeek and bundled OpenCode presets
-  have a **1,000,000-token context window** (custom ids fall back to the same 1M
-  window). The default `context_tokens = 0` means *automatic*: the budget is
-  the real model window and auto-compaction triggers at **950k tokens** (50k
-  headroom for the current request and reply). Setting an explicit
-  `context_tokens` (8,000–4,000,000) uses that as the budget and triggers at
-  95% of it; the meter denominator still reflects the real 1M window.
+- **Real window, automatic budget.** Aster uses each model's real context
+  window as the denominator and automatic budget: DeepSeek and most paid
+  OpenCode presets are **1,000,000 tokens**; Kimi K3/K3.1 Pro are 1,048,576;
+  `qwen3.8-max` is 262,144; `minimax-m3` is 512,000; `mistral-large-4` is
+  524,288; free models range from 200k to 4.19M; custom ids fall back to 1M.
+  The default `context_tokens = 0` means *automatic*. Automatic mode keeps 50k
+  headroom on 1M+ budgets (**950k trigger** on 1M) and 10% headroom on smaller
+  windows (for example 180k trigger on a 200k model). The economy profile
+  halves the effective budget first (500k budget / 450k trigger on 1M; 100k /
+  90k on 200k). An explicit `context_tokens` (8,000–4,000,000) sets the base
+  budget and triggers at 95% of the effective budget; the meter denominator
+  still reflects the real model window.
 - **Legacy config migration.** v0.1 configs with the old default
   `context_tokens = 96000` and no `config_version = 2` are migrated
-  automatically to `0` (automatic 1M) with a warning; any other explicit budget
-  is preserved.
+  automatically to `0` (automatic model window) with a warning; any other
+  explicit budget is preserved.
 - **Accurate measurement.** Aster tracks:
   - **Measured baseline** — provider-reported prompt tokens from the last
     completed model response, plus the assistant reply that followed and
@@ -606,17 +775,19 @@ automatically to xterm 256-colour palettes when truecolor is unavailable:
   - After compaction, trimming, or forking, the measured baseline resets until
     the next reply.
 - **Where to see it:**
-  - **Header**: colored mini bar, precise percentage of the 1M window (for
-    example `0.22%`, `41%`), and `used/1M` (`2.2k/1M`).
-  - **Sidebar CONTEXT**: 8-cell bar with the same percentage, `used/1M tokens`,
-    and `last reply N actual` once a reply has arrived.
-  - **`/context`**: effective usage out of 1M, provider-reported last reply,
-    measured baseline plus newer-message tokens, effective source, local
-    next-request estimate, system/instructions/tools/conversation/summary/plan
-    breakdown, the auto-compaction trigger and current budget usage, and the
+  - **Header**: colored mini bar, precise percentage of the real window (for
+    example `0.22%`, `41%`), and `used/window` (`2.2k/1M`, `2.1k/200k`).
+  - **Sidebar CONTEXT**: 8-cell bar with the same percentage, `used/window
+    tokens`, and `last reply N actual` once a reply has arrived.
+  - **`/context`**: effective usage out of the real window, provider-reported
+    last reply, measured baseline plus newer-message tokens, effective source,
+    local next-request estimate, token profile and effective thinking strength,
+    system/instructions/tools/conversation/summary/plan breakdown, the
+    profile-aware auto-compaction trigger and current budget usage, and the
     five largest messages with role, index, estimated tokens, and a preview.
 - **Auto-compaction** runs before a request when effective usage exceeds the
-  threshold (950k in automatic mode, 95% of an explicit budget):
+  threshold (950k on a 1M automatic window, 450k in economy, 95% of an explicit
+  budget):
   - Older complete turns before a user-message boundary are summarised by a
     quiet non-thinking request (transcript up to 500,000 characters, summary up
     to 12,000 characters) and replaced by one system summary message; recent
@@ -650,7 +821,7 @@ aster run --resume latest "now update the README for that change"
 
 ```json
 {
-  "version": "0.3.0",
+  "version": "0.4.0",
   "session_id": "ses_…",
   "provider": "deepseek",
   "opencode_plan": "go",
@@ -699,6 +870,8 @@ Frequently used forms:
 aster --cwd ~/projects/app chat
 aster run --provider deepseek --model deepseek-v4-pro --plan "review this"
 aster run --provider opencode --opencode-plan payg --model kimi-k3 "…"
+aster run --profile economy "summarise this module"        # save tokens, lower effect
+aster run --profile quality --effort max "review this design" # higher effect, more tokens
 aster run --base-url http://127.0.0.1:8080/v1 "…"          # local proxy / tests
 aster sessions
 aster sessions show latest
@@ -707,6 +880,7 @@ aster sessions remove ses_0123456789abcdef01234567
 aster auth status
 aster config path
 aster config set context_tokens 64000
+aster config set profile economy
 aster config set theme tokyo-night
 aster config set deepseek_base_url https://api.deepseek.com
 ```
@@ -793,8 +967,9 @@ model = "glm-5.3"                # active model id
 opencode_plan = "go"             # go | payg
 deepseek_base_url = ""           # empty = https://api.deepseek.com
 opencode_base_url = ""           # empty = per-plan default endpoint
-thinking = "auto"                # auto | on | off   (DeepSeek only)
-effort = "auto"                  # auto | low | medium | high | xhigh | max
+thinking = "auto"                # auto | on | off   (DeepSeek; OpenCode uses effort)
+effort = "auto"                  # auto | minimal | low | medium | high | xhigh | max
+profile = "normal"               # normal (default, no badge) | economy | quality
 mode = "build"                   # build (default, auto tools) | plan | ask
 theme = "one-atom-dark"          # any built-in theme id
 show_reasoning = true
@@ -802,7 +977,7 @@ max_steps = 32                   # 1..=100 tool/response steps per turn
 max_retries = 3                  # 0..=8 retries for 429/5xx before output
 command_timeout_secs = 120       # 1..=3600 default shell timeout
 config_version = 2               # internal schema version (migrations)
-context_tokens = 0               # 0 = automatic 1M window (950k trigger); or 8000..=4000000 override (95% trigger)
+context_tokens = 0               # 0 = automatic model window; or 8000..=4000000 override (95% trigger)
 max_tool_output = 24000          # 1000..=200000 characters returned to the model
 max_tokens = 0                   # 0 = provider default; otherwise 256..=393216
 sandbox = "auto"                 # auto | off (Seatbelt on macOS)
@@ -813,10 +988,16 @@ truecolor = "auto"               # auto | on | off (256-colour fallback)
 Invalid or missing fields fall back safely with a warning; out-of-range numbers
 are clamped. Legacy `mode = "auto"` loads as BUILD and `mode = "readonly"` loads
 as PLAN. Legacy v0.1 `context_tokens = 96000` (without `config_version = 2`)
-migrates to `0` = automatic 1M window, with auto-compaction triggering at 950k;
-use `aster config set context_tokens 0` to return to automatic mode at any time.
-Unknown themes warn and fall back to `one-atom-dark`. Update one value at a time
-with `aster config set <key> <value>`, or edit the file and run `aster doctor`.
+migrates to `0` = automatic model window; use `aster config set context_tokens 0`
+to return to automatic mode at any time. `profile` defaults to `normal` and
+`aster config set profile economy|quality` switches the token profile.
+`thinking`/`effort` are the persisted form of `/think`; switching models keeps
+them and safely maps unsupported levels to the nearest supported level.
+OpenCode free models are selected via `/model` (group **OpenCode Free**) so the
+plan switches to pay-as-you-go automatically; if you edit the file manually,
+set `opencode_plan = "payg"` and `model = "<free-id>"`. Unknown themes warn and
+fall back to `one-atom-dark`. Update one value at a time with `aster config set
+<key> <value>`, or edit the file and run `aster doctor`.
 
 ### Credentials
 
@@ -842,7 +1023,12 @@ See [SECURITY.md](SECURITY.md) for the full threat model. Highlights:
   command goes through the command policy guard rail, secret environment
   scrubbing, process-group timeout/cancellation, and (on macOS) the Seatbelt
   sandbox. PLAN mode blocks all mutation tools. Optional ASK mode restores
-  per-call approvals.
+  per-call approvals. Token profiles and thinking strength only change model
+  parameters/limits; they never relax mode gates, workspace confinement, the
+  command policy, or Seatbelt. Free OpenCode promotions are clearly marked
+  with privacy notes (some log or train on requests); selecting one shows a
+  warning, and Aster never stores or sends data to a model other than the one
+  you selected.
 - **Shell sandbox on macOS** — with `sandbox = "auto"`, commands run under
   `/usr/bin/sandbox-exec` with a generated Seatbelt profile: writes only in the
   workspace, temp, and developer download caches; credential stores, keychains,
@@ -887,8 +1073,10 @@ The test suite includes:
   real macOS Seatbelt profile, theme palettes and RGB→256 conversion, slash
   command filtering/completion, theme preview/commit/revert, BUILD↔PLAN
   toggling, session tabs and active-turn guards, fork/rename/export, mouse
-  click/wheel hit-testing, 1M context helpers, legacy config migration, and
-  precise context labels.
+  click/wheel hit-testing, context helpers, legacy config migration, precise
+  context labels, token profiles and effective limits, model-aware thinking
+  resolution/validation for official and free models, and OpenCode capability
+  parsing (thinking levels, free flags).
 - Integration tests against a local mock HTTP/1.1 server covering DeepSeek
   streaming tool calls and reasoning replay, OpenCode headers and billing
   metadata, retries with `Retry-After`, key redaction, incomplete streams,
@@ -896,19 +1084,26 @@ The test suite includes:
   hallucinated mutations, optional ASK denial and per-turn approval, read-only
   tool lists, automatic compaction at the 950k 1M-window trigger and fallback
   trimming when summarisation fails (both continuing the same turn),
-  provider prompt-token baselines, cancellation, CLI JSON/streaming output,
-  CLI fork and resume, SIGINT child cleanup, and `doctor`/`models --refresh`.
+  provider prompt-token baselines, token-profile request shaping
+  (normal/economy/quality), DeepSeek/OpenCode model-aware reasoning
+  parameters, cancellation, CLI JSON/streaming output, CLI `models`/`doctor`
+  profile and thinking output, CLI fork and resume, SIGINT child cleanup, and
+  `doctor`/`models --refresh`.
 - Renderer tests at sizes from 20×8 to 140×40 for welcome, transcript, sidebar,
-  busy/scrolled footers, tab bar and overflow navigation, approval dialogs,
-  slash-command popup, model/session/theme pickers, masked key input, context
-  monitor, and info modals across truecolor, 256-colour, and monochrome themes.
+  busy/scrolled footers, tab bar and overflow navigation, token-profile
+  badges (hidden in normal, visible in economy/quality) and always-visible
+  think labels, free-model picker rows with thinking strengths, approval
+  dialogs, slash-command popup, model/session/theme pickers, masked key input,
+  context monitor, and info modals across truecolor, 256-colour, and
+  monochrome themes.
 
 A real PTY smoke test with a mock provider verifies welcome and tab-bar
-rendering, `/` guidance and filtering, BUILD auto-execution, theme live preview,
-`Ctrl+J` multi-line input, `Tab` BUILD↔PLAN toggling with persisted config,
-accurate `/context`, `/fork`, `/rename`, `/export`, `/sessions`, `/new`, `/tab`,
-`/close` and live tabs, SGR mouse wheel/click handling, cancellation with `Esc`,
-resume, and `/quit`.
+rendering, `/` guidance and filtering, BUILD auto-execution, `/profile`,
+`/think`, `/free`, profile badge visibility, thinking strength display, theme
+live preview, `Ctrl+J` multi-line input, `Tab` BUILD↔PLAN toggling with
+persisted config, accurate `/context`, `/fork`, `/rename`, `/export`,
+`/sessions`, `/new`, `/tab`, `/close` and live tabs, SGR mouse wheel/click
+handling, cancellation with `Esc`, resume, and `/quit`.
 
 ## Project layout
 
@@ -916,10 +1111,10 @@ resume, and `/quit`.
 src/
   main.rs        thin binary entry point (SIGPIPE, error formatting)
   cli.rs         clap commands: chat, run, models, sessions (incl. fork), auth, config, doctor
-  config.rs      typed config, paths, overrides, legacy mode compatibility
+  config.rs      typed config, paths, overrides, token profiles, thinking resolution, legacy migration
   auth.rs        API key wrapper, environment/file resolution, private storage
   provider.rs    provider identities, plans, endpoint normalisation and URL safety
-  models.rs      bundled presets with 1M context windows and live catalogue parsing
+  models.rs      bundled presets (paid + free) with context/reasoning capabilities and live catalogue parsing
   api.rs         Chat Completions client: SSE accumulation, retries, errors
   sse.rs         bounded Server-Sent Events reader
   agent.rs       agent loop, mode gates, tool approvals, compaction, events
@@ -933,13 +1128,13 @@ src/
   markdown.rs    Markdown/plain rendering with display-width wrapping
   theme.rs       11 RGB themes, automatic 256-colour conversion, NO_COLOR
   input.rs       grapheme-aware multi-line input editor
-  app.rs         TUI state machine, session tabs, slash palette, overlays, context monitor, key/mouse handling
+  app.rs         TUI state machine, session tabs, slash palette, token profile/think/free overlays, context monitor, key/mouse handling
   ui.rs          ratatui rendering, tab bar, hit regions for mouse interaction
   tui.rs         terminal lifecycle, signals, event loop
   sanitize.rs    terminal/bidi sanitisation and truncation
 tests/
   integration.rs mock HTTP server + end-to-end agent/CLI tests
-dist/            prebuilt macOS v0.3.0 archives and SHA256SUMS
+dist/            prebuilt macOS v0.4.0 archives and SHA256SUMS
 scripts/         release build script
 ```
 
@@ -960,12 +1155,20 @@ scripts/         release build script
   translation; DeepSeek uses its OpenAI-compatible Chat Completions API.
 - **No image/PDF input, MCP servers, plugins, or sub-agents yet.** The focus is
   a complete, reliable core loop for text-based coding work on older Macs.
-- **OpenCode free-tier models** are restricted to the official OpenCode client
-  and cannot be used by Aster.
-- **Model catalogues change**; bundled presets are a snapshot. Use
-  `aster models --refresh` and `/model <id>` for newer ids. Custom model ids
-  use the 1M fallback context window; set an explicit `context_tokens` if your
-  gateway model has a smaller window.
+- **OpenCode free-tier models** are listed and selectable for visibility, but
+  OpenCode documents them as restricted to the official OpenCode client;
+  requests from Aster normally receive HTTP 403/429. Promotions are
+  limited-time, region-gated, and some log or train on requests.
+- **Model catalogues change**; bundled presets and thinking capabilities are a
+  snapshot of the public catalogue (2026-12-19). Use `aster models --refresh`
+  and `/model <id>` for newer ids; live refresh output includes current
+  `think` levels and `free` markers. Custom model ids use the 1M fallback
+  context window and pass configured thinking levels through; set an explicit
+  `context_tokens` if your gateway model has a smaller window.
+- **Token profiles are trade-offs, not guarantees** — economy reduces effort
+  and limits (lower quality possible), quality increases them (higher token
+  usage); explicit `/think` settings override the profile's automatic thinking
+  choice, and provider token counts can vary by tokenizer.
 - **Cancellation while waiting for a slow model** takes effect when the next
   stream chunk arrives (or the request ends); commands cancel within one polling
   interval and kill their process group.

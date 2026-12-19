@@ -19,9 +19,12 @@ use crate::agent::{
 use crate::api::fetch_models;
 use crate::app::App;
 use crate::auth::{AuthStore, KeySource};
-use crate::config::{CliOverrides, Config, Effort, Mode, Paths, ThinkingMode};
+use crate::config::{CliOverrides, Config, Effort, Mode, Paths, ThinkingMode, TokenProfile};
 use crate::error::{AsterError, Result};
-use crate::models::{format_context, DEEPSEEK_MODELS, OPENCODE_GO_MODELS, OPENCODE_PAYG_MODELS};
+use crate::models::{
+    format_context, DEEPSEEK_MODELS, OPENCODE_FREE_MODELS, OPENCODE_FREE_NON_CHAT,
+    OPENCODE_GO_MODELS, OPENCODE_PAYG_MODELS,
+};
 use crate::provider::{resolve_endpoint, OpenCodePlan, ProviderKind};
 use crate::sanitize::{one_line, sanitize_text, short_inline, truncate_chars};
 use crate::session::{format_age, Session, SessionStore};
@@ -100,9 +103,12 @@ pub struct ModelArgs {
     /// Thinking mode: auto, on, or off (DeepSeek)
     #[arg(long, value_name = "MODE")]
     pub thinking: Option<String>,
-    /// Reasoning effort: auto, low, medium, high, xhigh, max
+    /// Reasoning effort: auto, minimal, low, medium, high, xhigh, max
     #[arg(long, value_name = "EFFORT")]
     pub effort: Option<String>,
+    /// Token profile: normal (default), economy (save tokens), quality (more tokens)
+    #[arg(long, value_name = "PROFILE")]
+    pub profile: Option<String>,
 }
 
 #[derive(Args, Clone, Debug, Default)]
@@ -136,6 +142,11 @@ impl ModelArgs {
             .map(ThinkingMode::parse)
             .transpose()?;
         let effort = self.effort.as_deref().map(Effort::parse).transpose()?;
+        let profile = self
+            .profile
+            .as_deref()
+            .map(TokenProfile::parse)
+            .transpose()?;
         let mode_override = if mode.auto {
             Some(Mode::Build)
         } else if mode.read_only {
@@ -152,6 +163,7 @@ impl ModelArgs {
             base_url: self.base_url.clone(),
             thinking,
             effort,
+            profile,
             mode: mode_override,
         })
     }
@@ -755,10 +767,11 @@ fn print_presets(title: &str, presets: &[crate::models::Preset]) {
     println!("{title}");
     for preset in presets {
         println!(
-            "  {:<28} {:<26} {:<6} {}",
+            "  {:<28} {:<28} {:<6} think: {:<34} {}",
             preset.id,
             preset.name,
             format_context(u64::from(preset.context)),
+            preset.reasoning.think_summary(),
             preset.note
         );
     }
@@ -785,8 +798,19 @@ fn cmd_models(args: ModelsArgs, paths: &Paths) -> Result<ExitCode> {
         "OpenCode Pay-as-you-go (https://opencode.ai/inference)",
         OPENCODE_PAYG_MODELS,
     );
+    print_presets(
+        "OpenCode Free (limited-time promotions; normally restricted to the official OpenCode app)",
+        OPENCODE_FREE_MODELS,
+    );
+    for preset in OPENCODE_FREE_NON_CHAT {
+        println!(
+            "  not chat-compatible: {} ({}) — {}",
+            preset.id, preset.name, preset.note
+        );
+    }
+    println!();
     println!("Any other model id accepted by the provider works via `/model <id>` or `aster config set model <id>`.");
-    println!("Free OpenCode models are only available inside OpenCode itself and are intentionally not listed.");
+    println!("OpenCode documents free-tier chat models as available only from inside the OpenCode app; other clients normally receive HTTP 403/429. Some free promotions log or train on requests (see notes). Use `/free` in the TUI for details.");
 
     if args.refresh {
         println!();
@@ -831,7 +855,12 @@ fn cmd_models(args: ModelsArgs, paths: &Paths) -> Result<ExitCode> {
                 .as_ref()
                 .map(|text| format!(" · {text}"))
                 .unwrap_or_default();
-            println!("  {:<34} {}{apis}{context}{note}", model.id, model.name);
+            let think = format!(" · think {}", model.think_summary());
+            let free = if model.free { " · free" } else { "" };
+            println!(
+                "  {:<34} {}{apis}{context}{think}{free}{note}",
+                model.id, model.name
+            );
         }
     }
     Ok(ExitCode::SUCCESS)
@@ -1123,15 +1152,31 @@ fn cmd_doctor(args: DoctorArgs, paths: &Paths) -> ExitCode {
         config.model
     );
     println!(
-        "mode        {} ({}) · thinking {} · effort {}",
+        "mode        {} ({})",
         config.mode.label(),
-        config.mode.description(),
-        config.thinking,
-        config.effort
+        config.mode.description()
     );
     println!(
-        "theme       {} · context budget {} tokens",
-        config.theme, config.context_tokens
+        "profile     {} ({}) · thinking {} · effort {} · effective think: {} (supported: {})",
+        config.profile.as_str(),
+        config.profile.label(),
+        config.thinking,
+        config.effort,
+        config.think_display_label(),
+        config.think_supported_summary()
+    );
+    println!(
+        "context     window {} tokens · effective budget {} tokens · auto-compaction trigger {} tokens",
+        format_context(config.context_window() as u64),
+        format_context(config.context_budget() as u64),
+        format_context(config.compaction_threshold() as u64)
+    );
+    println!(
+        "limits      tool output {} chars · max steps {} · mouse {} · theme {}",
+        config.effective_max_tool_output(),
+        config.effective_max_steps(),
+        config.mouse,
+        config.theme
     );
     match resolve_endpoint(
         config.provider,
@@ -1281,6 +1326,7 @@ mod tests {
             base_url: Some("https://api.deepseek.com".to_owned()),
             thinking: Some("off".to_owned()),
             effort: Some("max".to_owned()),
+            profile: Some("economy".to_owned()),
         };
         let mode = ModeArgs {
             auto: false,
@@ -1292,6 +1338,7 @@ mod tests {
         assert_eq!(overrides.model.as_deref(), Some("deepseek-v4-pro"));
         assert_eq!(overrides.thinking, Some(ThinkingMode::Off));
         assert_eq!(overrides.effort, Some(Effort::Max));
+        assert_eq!(overrides.profile, Some(TokenProfile::Economy));
         assert_eq!(overrides.mode, Some(Mode::Plan));
         let bad = ModelArgs {
             provider: Some("nope".to_owned()),

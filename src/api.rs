@@ -443,6 +443,9 @@ fn protocol_error_from_value(value: &Value) -> Option<ApiError> {
 
 fn error_from_http(status: u16, body: &str, retry_after_secs: Option<u64>) -> ApiError {
     let detail = error_message_from_body(body);
+    let detail_lower = detail.to_ascii_lowercase();
+    let free_model_hint = detail_lower.contains("free")
+        && (detail_lower.contains("opencode") || detail_lower.contains("free usage"));
     let (kind, message, retryable) = match status {
         300..=399 => (
             ApiErrorKind::Protocol,
@@ -465,9 +468,15 @@ fn error_from_http(status: u16, body: &str, retry_after_secs: Option<u64>) -> Ap
         ),
         403 => (
             ApiErrorKind::Forbidden,
-            format!(
-                "Access denied (403): {detail} Check that your API key has access to this model and plan."
-            ),
+            if free_model_hint {
+                format!(
+                    "Access denied (403): {detail} OpenCode free models are normally restricted to the official OpenCode client; choose a paid or Go model if this key is refused."
+                )
+            } else {
+                format!(
+                    "Access denied (403): {detail} Check that your API key has access to this model and plan."
+                )
+            },
             false,
         ),
         404 => (
@@ -487,7 +496,13 @@ fn error_from_http(status: u16, body: &str, retry_after_secs: Option<u64>) -> Ap
         ),
         429 => (
             ApiErrorKind::RateLimit,
-            format!("Rate limited (429): {detail}"),
+            if free_model_hint {
+                format!(
+                    "Rate limited (429): {detail} OpenCode free models are limited-time promotions normally restricted to the official OpenCode client; choose a paid or Go model if this key is refused."
+                )
+            } else {
+                format!("Rate limited (429): {detail}")
+            },
             true,
         ),
         500..=599 => (
@@ -945,11 +960,30 @@ impl ApiClient {
                 }
             }
             ProviderKind::OpenCode => {
-                if self.effort != Effort::Auto {
-                    body.insert(
-                        "reasoning_effort".to_owned(),
-                        Value::String(self.effort.as_str().to_owned()),
-                    );
+                let caps =
+                    crate::models::preset(self.endpoint.provider, self.endpoint.plan, &self.model)
+                        .map(|preset| preset.reasoning);
+                if self.thinking == ThinkingMode::Off {
+                    // `none` disables reasoning on toggle-capable or
+                    // `none`-supporting models; unknown custom ids get a
+                    // best-effort `none`, while known models without an off
+                    // switch are left at their provider default.
+                    let allowed = caps.is_none_or(|caps| caps.supports_off());
+                    if allowed {
+                        body.insert(
+                            "reasoning_effort".to_owned(),
+                            Value::String("none".to_owned()),
+                        );
+                    }
+                } else if self.effort != Effort::Auto {
+                    let allowed =
+                        caps.is_none_or(|caps| caps.supports_effort(self.effort.as_str()));
+                    if allowed {
+                        body.insert(
+                            "reasoning_effort".to_owned(),
+                            Value::String(self.effort.as_str().to_owned()),
+                        );
+                    }
                 }
             }
         }
@@ -1492,5 +1526,83 @@ mod tests {
         let short = ChatMessage::user("hi");
         let long = ChatMessage::user("你好世界".repeat(100));
         assert!(long.estimated_tokens() > short.estimated_tokens() + 100);
+    }
+
+    #[test]
+    fn opencode_reasoning_effort_respects_model_capabilities() {
+        // Toggle-capable free model: explicit off sends reasoning_effort none.
+        let mut api = client(ProviderKind::OpenCode, OpenCodePlan::Payg);
+        api.model = "deepseek-v4.1-flash-free".to_owned();
+        api.thinking = ThinkingMode::Off;
+        api.effort = Effort::Auto;
+        let body = api.build_request(&[ChatMessage::user("hi")], &[], true);
+        assert_eq!(body["reasoning_effort"], "none");
+        assert!(body.get("thinking").is_none());
+
+        // Fixed-level GLM-5.3 has no off switch: never send none, only levels
+        // present in its capability list.
+        let mut api = client(ProviderKind::OpenCode, OpenCodePlan::Go);
+        api.thinking = ThinkingMode::Off;
+        let body = api.build_request(&[ChatMessage::user("hi")], &[], true);
+        assert!(body.get("reasoning_effort").is_none());
+        api.thinking = ThinkingMode::On;
+        api.effort = Effort::Medium;
+        let body = api.build_request(&[ChatMessage::user("hi")], &[], true);
+        assert!(body.get("reasoning_effort").is_none());
+        api.effort = Effort::Max;
+        let body = api.build_request(&[ChatMessage::user("hi")], &[], true);
+        assert_eq!(body["reasoning_effort"], "max");
+
+        // Fixed-reasoning model: no effort field is sent even if configured.
+        let mut api = client(ProviderKind::OpenCode, OpenCodePlan::Payg);
+        api.model = "big-pickle".to_owned();
+        api.effort = Effort::High;
+        let body = api.build_request(&[ChatMessage::user("hi")], &[], true);
+        assert!(body.get("reasoning_effort").is_none());
+
+        // Unknown custom ids keep the best-effort effort value.
+        api.model = "my-custom-model".to_owned();
+        api.effort = Effort::Minimal;
+        let body = api.build_request(&[ChatMessage::user("hi")], &[], true);
+        assert_eq!(body["reasoning_effort"], "minimal");
+        api.thinking = ThinkingMode::Off;
+        api.effort = Effort::Auto;
+        let body = api.build_request(&[ChatMessage::user("hi")], &[], true);
+        assert_eq!(body["reasoning_effort"], "none");
+    }
+
+    #[test]
+    fn deepseek_minimal_effort_maps_to_low() {
+        let mut api = client(ProviderKind::DeepSeek, OpenCodePlan::Go);
+        api.thinking = ThinkingMode::On;
+        api.effort = Effort::Minimal;
+        let body = api.build_request(&[ChatMessage::user("hi")], &[], true);
+        assert_eq!(body["thinking"]["type"], "enabled");
+        assert_eq!(body["reasoning_effort"], "low");
+    }
+
+    #[test]
+    fn free_model_limit_errors_include_a_clear_hint() {
+        let body =
+            r#"{"error":{"message":"Free usage limit reached. Free models work in OpenCode"}}"#;
+        let error = error_from_http(429, body, None);
+        assert!(
+            error.message.contains("free models are limited-time"),
+            "{}",
+            error.message
+        );
+        assert!(
+            error.message.contains("OpenCode client"),
+            "{}",
+            error.message
+        );
+        let ordinary = error_from_http(429, "slow down", None);
+        assert!(!ordinary.message.contains("free models"));
+        let forbidden = error_from_http(403, body, None);
+        assert!(
+            forbidden.message.contains("OpenCode client"),
+            "{}",
+            forbidden.message
+        );
     }
 }

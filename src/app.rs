@@ -20,7 +20,7 @@ use crate::agent::{
     NoticeLevel, ToolViewStatus, TurnKind, TurnOutcome, TurnRequest,
 };
 use crate::auth::AuthStore;
-use crate::config::{Config, Mode, Paths};
+use crate::config::{Config, Mode, Paths, TokenProfile};
 use crate::input::InputEditor;
 use crate::models::{bundled_choices, ModelChoice};
 use crate::prompt::{build_system_prompt, estimate_prompt_tokens, load_project_instructions};
@@ -268,7 +268,8 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         name: "context",
         aliases: &[],
         args: "",
-        description: "Monitor 1M context usage, breakdown, and 950k auto-compaction",
+        description:
+            "Monitor context usage, breakdown, auto-compaction threshold, and largest messages",
         needs_arg: false,
         takes_args: false,
     },
@@ -309,6 +310,14 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         aliases: &[],
         args: "",
         description: "Close the current tab (saved sessions stay on disk)",
+        needs_arg: false,
+        takes_args: false,
+    },
+    SlashCommandSpec {
+        name: "free",
+        aliases: &[],
+        args: "",
+        description: "List OpenCode free models and their supported thinking strengths",
         needs_arg: false,
         takes_args: false,
     },
@@ -405,6 +414,23 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         aliases: &[],
         args: "[deepseek|opencode] [go|payg]",
         description: "Switch provider or OpenCode plan",
+        needs_arg: false,
+        takes_args: true,
+    },
+    SlashCommandSpec {
+        name: "profile",
+        aliases: &["tokens", "spend"],
+        args: "[normal|economy|quality]",
+        description:
+            "Token profile: normal (default) | economy (save tokens) | quality (more tokens)",
+        needs_arg: false,
+        takes_args: true,
+    },
+    SlashCommandSpec {
+        name: "think",
+        aliases: &["thinking", "effort"],
+        args: "[level]",
+        description: "Show or set the thinking strength supported by the current model",
         needs_arg: false,
         takes_args: true,
     },
@@ -1657,7 +1683,7 @@ impl App {
                     level: NoticeLevel::Warn,
                     text: format!(
                         "Reached the maximum of {} steps. Send “continue” to keep going.",
-                        self.config.max_steps
+                        self.config.effective_max_steps()
                     ),
                 });
             }
@@ -1723,31 +1749,91 @@ impl App {
         }
     }
 
-    fn open_context_overlay(&mut self) {
-        let body = self.context_markdown();
+    fn open_info_overlay(&mut self, title: &str, body: String) {
         self.overlay = Some(Overlay::Info {
-            title: "Context monitor".to_owned(),
+            title: title.to_owned(),
             body,
             scroll: 0,
         });
+    }
+
+    fn open_context_overlay(&mut self) {
+        let body = self.context_markdown();
+        self.open_info_overlay("Context monitor", body);
     }
 
     fn open_diff_overlay(&mut self) {
         let body = diff_markdown(&self.session);
-        self.overlay = Some(Overlay::Info {
-            title: "Changed files".to_owned(),
-            body,
-            scroll: 0,
-        });
+        self.open_info_overlay("Changed files", body);
     }
 
     fn open_status_overlay(&mut self) {
         let body = self.status_markdown();
-        self.overlay = Some(Overlay::Info {
-            title: "Session status".to_owned(),
-            body,
-            scroll: 0,
-        });
+        self.open_info_overlay("Session status", body);
+    }
+
+    fn handle_profile_command(&mut self, argument: &str) {
+        if argument.trim().is_empty() {
+            let body = self.profile_markdown();
+            self.open_info_overlay("Token profile", body);
+            return;
+        }
+        match TokenProfile::parse(argument) {
+            Ok(profile) => {
+                self.config.profile = profile;
+                self.persist_config();
+                let message = if profile.is_normal() {
+                    "Token profile: normal — current behaviour (badge hidden)".to_owned()
+                } else {
+                    format!(
+                        "Token profile: {} — {} · think {}",
+                        profile.as_str(),
+                        profile.label().to_ascii_lowercase(),
+                        self.config.think_display_label()
+                    )
+                };
+                self.toast(ToastLevel::Info, message);
+            }
+            Err(error) => {
+                let message = error.to_string();
+                let message = message
+                    .strip_prefix("configuration error: ")
+                    .unwrap_or(&message);
+                self.toast(ToastLevel::Error, message.to_owned());
+            }
+        }
+    }
+
+    fn handle_think_command(&mut self, argument: &str) {
+        if argument.trim().is_empty() {
+            let body = self.thinking_markdown();
+            self.open_info_overlay("Thinking strength", body);
+            return;
+        }
+        match self.config.set_think(argument) {
+            Ok(note) => {
+                self.persist_config();
+                let effective = self.config.think_display_label();
+                let configured = self.config.configured_think_label();
+                let mut message = match note {
+                    Some(note) => format!("Thinking: {effective} ({note})"),
+                    None if configured != effective => {
+                        format!("Thinking: {effective} (configured {configured})")
+                    }
+                    None => format!("Thinking: {effective}"),
+                };
+                message.push_str(" · supported: ");
+                message.push_str(&self.config.think_supported_summary());
+                self.toast(ToastLevel::Info, message);
+            }
+            Err(error) => {
+                let message = error.to_string();
+                let message = message
+                    .strip_prefix("configuration error: ")
+                    .unwrap_or(&message);
+                self.toast(ToastLevel::Error, format!("Thinking: {message}"));
+            }
+        }
     }
 
     fn toggle_reasoning_key(&mut self, key: &str) {
@@ -2714,8 +2800,14 @@ impl App {
             }
             "plan" => self.set_mode(Mode::Plan),
             "build" => self.set_mode(Mode::Build),
+            "profile" | "tokens" | "spend" => self.handle_profile_command(argument),
+            "think" | "thinking" | "effort" => self.handle_think_command(argument),
             "compact" => self.start_compact(),
             "context" => self.open_context_overlay(),
+            "free" => {
+                let body = free_models_markdown();
+                self.open_info_overlay("OpenCode free models", body);
+            }
             "new" | "clear" => {
                 let title = (!argument.is_empty()).then_some(argument);
                 self.new_tab(title);
@@ -2792,6 +2884,82 @@ impl App {
                 });
             }
         }
+    }
+
+    /// Markdown shown by `/profile`: explains the three token profiles and
+    /// the effective settings right now.
+    pub fn profile_markdown(&self) -> String {
+        let profile = self.config.profile;
+        let window = self.context_window();
+        let budget = self.config.context_budget();
+        let threshold = self.config.compaction_threshold();
+        let mut out = String::from("# Token profile\n\n");
+        out.push_str(&format!(
+            "Current: **{}** — {}\n\n",
+            profile.as_str(),
+            profile.description()
+        ));
+        out.push_str("## Options\n\n");
+        out.push_str("- **normal** (default) — current behaviour. Uses configured thinking/effort, the full context budget, configured tool-output cap, and configured step limit. No profile badge is shown in the UI.\n");
+        out.push_str("- **economy** — saves tokens, accepts lower quality: automatic thinking becomes `off` or the lowest supported level; the auto-compaction budget is halved (e.g. 500k budget / 450k trigger for a 1M window); tool output is capped at 12k characters; per-turn steps are halved (maximum 16).\n");
+        out.push_str("- **quality** — higher quality, accepts more tokens: automatic thinking becomes the highest supported level; the full model context budget is kept (950k trigger for a 1M window); tool output is raised to at least 48k characters; per-turn steps are doubled (up to 100).\n\n");
+        out.push_str("Explicit `/think <level>` settings override the profile's automatic thinking choice. The other profile limits still apply. The profile badge (`SAVE TOKENS` / `HIGH QUALITY`) appears in the input title only when a non-normal profile is active.\n\n");
+        out.push_str("## Effective now\n\n");
+        out.push_str(&format!(
+            "- Model: `{}` · think **{}** (configured {}, supported: {})\n",
+            self.config.model,
+            self.config.think_display_label(),
+            self.config.configured_think_label(),
+            self.config.think_supported_summary()
+        ));
+        out.push_str(&format!(
+            "- Context window: {} · effective budget: {} · auto-compaction trigger: {}\n",
+            format_context_amount(window),
+            format_context_amount(budget),
+            format_context_amount(threshold)
+        ));
+        out.push_str(&format!(
+            "- Tool output limit: {} chars · max steps per turn: {}\n\n",
+            self.config.effective_max_tool_output(),
+            self.config.effective_max_steps()
+        ));
+        out.push_str("Set it with `/profile normal|economy|quality` or `aster config set profile <profile>`.");
+        out
+    }
+
+    /// Markdown shown by `/think`: current setting, effective level, and the
+    /// strengths supported by the active model.
+    pub fn thinking_markdown(&self) -> String {
+        let effective = self.config.effective_think();
+        let mut out = String::from("# Thinking strength\n\n");
+        out.push_str(&format!(
+            "- Provider / model: {} · `{}`\n",
+            provider_label(self.config.provider, self.config.opencode_plan),
+            self.config.model
+        ));
+        out.push_str(&format!(
+            "- Configured: `{}` · effective: `{}`\n",
+            self.config.configured_think_label(),
+            effective.label
+        ));
+        if let Some(note) = self.config.think_default_note() {
+            out.push_str(&format!("- Model note: {note}\n"));
+        }
+        out.push_str(&format!(
+            "- Supported levels for this model: `{}`\n",
+            self.config.think_supported_summary()
+        ));
+        out.push_str(&format!(
+            "- Token profile: `{}` — profile defaults only apply while configured thinking is `auto`\n\n",
+            self.config.profile.as_str()
+        ));
+        out.push_str("## Set it\n\n");
+        out.push_str("- `/think auto` — use the provider default (economy/quality may pick the lowest/highest supported effort automatically)\n");
+        out.push_str("- `/think off` — disable thinking where the model supports it\n");
+        out.push_str("- `/think <level>` — one of the supported levels listed above (`minimal`, `low`, `medium`, `high`, `xhigh`, `max`)\n\n");
+        out.push_str("DeepSeek accepts `minimal`/`low` as `low`, `medium`/`high`/`xhigh` as `high`, and `max` as `max`. OpenCode sends `reasoning_effort` only when the model supports the chosen level; if you switch to a model with a different range, unsupported settings map to the nearest supported level. On models with fixed reasoning (no adjustable levels) or toggle-only models, only the levels shown above apply.\n\n");
+        out.push_str("The setting is saved to `config.toml` (`thinking`/`effort`) and can also be changed with `/profile` or `aster config set`.");
+        out
     }
 
     /// Markdown shown by `/context`: a transparent monitor of context usage.
@@ -2903,6 +3071,12 @@ impl App {
                 "local heuristic until the first provider reply"
             }
         ));
+        out.push_str(&format!(
+            "- **Token profile**: {} · **Think**: {} (supported: {})\n",
+            self.config.profile.as_str(),
+            self.config.think_display_label(),
+            self.config.think_supported_summary()
+        ));
         out.push_str("\n## Local breakdown\n\n");
         out.push_str(&format!(
             "- System prompt (without project notes): ~{} tokens\n",
@@ -2942,24 +3116,45 @@ impl App {
         ));
         out.push_str("\n## Auto-compaction\n\n");
         out.push_str(&format!(
-            "- Triggers at {} tokens (95% of the {} budget); current budget usage is {budget_percent}%, window usage is {label}.\n",
+            "- Triggers at {} tokens (effective budget {}; profile `{}`); current budget usage is {budget_percent}%, window usage is {label}.\n",
             format_context_amount(threshold),
-            format_context_amount(budget)
+            format_context_amount(budget),
+            self.config.profile.as_str()
         ));
         out.push_str("- When the limit is reached, older complete turns are summarised and the current request continues automatically on the compacted history. If summarising fails, old tool outputs and old turns are trimmed safely so the request can still proceed.\n");
+        let budget_note = if self.config.context_tokens == 0 {
+            let headroom = self.config.automatic_headroom();
+            if self.config.profile == TokenProfile::Economy {
+                format!(
+                    " (economy profile: 50% of the {} window; budget {} minus {} headroom = {} trigger)",
+                    format_context_amount(window),
+                    format_context_amount(budget),
+                    format_context_amount(headroom),
+                    format_context_amount(threshold)
+                )
+            } else {
+                format!(
+                    " (automatic: {} window minus {} headroom = {} trigger)",
+                    format_context_amount(window),
+                    format_context_amount(headroom),
+                    format_context_amount(threshold)
+                )
+            }
+        } else {
+            format!(
+                " (explicit `context_tokens` override; trigger at 95% of budget = {})",
+                format_context_amount(threshold)
+            )
+        };
         out.push_str(&format!(
             "- Context window: {} tokens ({} / `{}`). Auto-compaction budget: {} tokens{}.\n",
             format_context_amount(window),
             provider_label(self.config.provider, self.config.opencode_plan),
             self.config.model,
             format_context_amount(budget),
-            if self.config.context_tokens == 0 {
-                " (automatic: 1M window minus 50k headroom = 950k trigger)"
-            } else {
-                " (explicit `context_tokens` override; trigger at 95%)"
-            }
+            budget_note
         ));
-        out.push_str("- Change an explicit budget with `aster config set context_tokens <n>`; set it to `0` to return to automatic 1M context.\n");
+        out.push_str("- Change an explicit budget with `aster config set context_tokens <n>`; set it to `0` to return to automatic model-window context. `/profile economy` halves the effective budget and `/profile quality` restores the full window.\n");
         out.push_str("\n## Largest messages\n\n");
         let mut ranked: Vec<(usize, usize)> = self
             .session
@@ -3032,21 +3227,52 @@ impl App {
         self.session.opencode_plan = choice.plan;
         self.session.model = choice.id.clone();
         self.persist_config();
-        self.toast(
-            ToastLevel::Info,
-            format!("Model: {} · {}", choice.name, choice.group),
-        );
+        let message = if choice.group == "OpenCode Free" {
+            format!(
+                "Model: {} · {} (limited-time free promo; OpenCode app/region limits & data policy apply)",
+                choice.name, choice.group
+            )
+        } else {
+            format!("Model: {} · {}", choice.name, choice.group)
+        };
+        self.toast(ToastLevel::Info, message);
     }
 
     fn set_model_direct(&mut self, id: &str) {
         match self.config.set("model", id) {
             Ok(_) => {
+                let free = crate::models::is_free_model(&self.config.model);
+                let mut switched_plan = false;
+                if free
+                    && self.config.provider == ProviderKind::OpenCode
+                    && self.config.opencode_plan != OpenCodePlan::Payg
+                {
+                    self.config.opencode_plan = OpenCodePlan::Payg;
+                    switched_plan = true;
+                }
+                self.session.provider = self.config.provider;
+                self.session.opencode_plan = self.config.opencode_plan;
                 self.session.model = self.config.model.clone();
                 self.persist_config();
-                self.toast(
-                    ToastLevel::Info,
-                    format!("Model set to {}", self.config.model),
-                );
+                let message = if self.config.provider != ProviderKind::OpenCode && free {
+                    format!(
+                        "Model set to {} (free OpenCode models need `/provider opencode payg`)",
+                        self.config.model
+                    )
+                } else if switched_plan {
+                    format!(
+                        "Model set to {} · OpenCode plan switched to pay-as-you-go for free models (limited promo; see /free)",
+                        self.config.model
+                    )
+                } else if free {
+                    format!(
+                        "Model set to {} (limited-time free promo; OpenCode app/region limits & data policy apply)",
+                        self.config.model
+                    )
+                } else {
+                    format!("Model set to {}", self.config.model)
+                };
+                self.toast(ToastLevel::Info, message);
             }
             Err(error) => self.toast(ToastLevel::Error, error.to_string()),
         }
@@ -3160,11 +3386,21 @@ impl App {
             Err(error) => out.push_str(&format!("- **Endpoint** invalid: {error}\n")),
         }
         out.push_str(&format!(
-            "- **Mode** {} ({}) · **Thinking** {} · **Effort** {}\n",
+            "- **Mode** {} ({}) · **Thinking** {} · **Effort** {} (effective `{}`; supported: {})\n",
             self.config.mode.label(),
             self.config.mode.description(),
             self.config.thinking,
-            self.config.effort
+            self.config.effort,
+            self.config.think_display_label(),
+            self.config.think_supported_summary()
+        ));
+        out.push_str(&format!(
+            "- **Token profile** {} — {}; effective limits: context budget {}, tool output {} chars, max steps {}\n",
+            self.config.profile.as_str(),
+            self.config.profile.description(),
+            format_context_amount(self.config.context_budget()),
+            self.config.effective_max_tool_output(),
+            self.config.effective_max_steps()
         ));
         out.push_str(&format!(
             "- **Theme** {} (`{}`)\n",
@@ -3469,6 +3705,40 @@ pub fn diff_markdown(session: &Session) -> String {
     out
 }
 
+/// Build the `/free` listing from the bundled snapshot plus a clear note
+/// about OpenCode's free-tier access and privacy caveats.
+pub fn free_models_markdown() -> String {
+    let mut out = String::from("# OpenCode free models\n\n");
+    out.push_str("Snapshot of the public OpenCode catalogue (2026-12-19). Free promotions are limited-time offers: models, regions, daily limits, and data policies change. Run `aster models --refresh` to see today's live catalogue.\n\n");
+    out.push_str("**Access caveat:** OpenCode's documentation says free-tier chat models are served only inside the official OpenCode client; other clients (including Aster) normally receive HTTP 403 or 429 even with an API key. The ids below are listed and selectable with `/model` in case your account or key is accepted; if the gateway refuses them, choose a paid OpenCode model or a Go model.\n\n");
+    out.push_str("## Chat models\n\n");
+    for preset in crate::models::OPENCODE_FREE_MODELS {
+        out.push_str(&format!(
+            "- **{}** (`{}`) — {} context · think: {} · {}\n",
+            preset.name,
+            preset.id,
+            format_context_amount(preset.context as usize),
+            preset.reasoning.think_details(),
+            preset.note
+        ));
+    }
+    out.push_str("\n## Not usable for chat\n\n");
+    for preset in crate::models::OPENCODE_FREE_NON_CHAT {
+        out.push_str(&format!(
+            "- **{}** (`{}`) — {}\n",
+            preset.name, preset.id, preset.note
+        ));
+    }
+    out.push_str("\n## Configure\n\n");
+    out.push_str("- Select one with `/model` (group **OpenCode Free**) or `/model <id>`; choosing a free id switches OpenCode to the pay-as-you-go endpoint where free models are listed.\n");
+    out.push_str("- Show or change the thinking strength with `/think` and `/think <auto|off|low|high|max|...>`; only levels listed for the current model are accepted.\n");
+    out.push_str(
+        "- Token profile (`/profile economy|normal|quality`) works with these models too.\n",
+    );
+    out.push_str("\n**Privacy:** some free promotions explicitly log or use requests to improve the model (see each note). Do not send confidential data to those models.\n");
+    out
+}
+
 pub fn help_markdown() -> &'static str {
     "# Aster help\n\n\
 ## Keys\n\
@@ -3482,11 +3752,14 @@ pub fn help_markdown() -> &'static str {
 - `Ctrl+U` delete to line start · `Ctrl+K` delete to line end · `Ctrl+W` delete previous word\n\
 - **Mouse** — wheel scrolls history or overlays; click thinking labels, tool rows, the mode badge, sidebar section headers, tabs, and overlay rows; in macOS Terminal hold Option while dragging to select text\n\n\
 ## Commands\n\
-- `/model [id]` pick a model (DeepSeek, OpenCode Go, OpenCode pay-as-you-go) or set an id\n\
+- `/model [id]` pick a model (DeepSeek, OpenCode Go, OpenCode pay-as-you-go, OpenCode Free) or set an id\n\
 - `/provider <deepseek|opencode> [go|payg]` switch provider or OpenCode plan\n\
 - `/theme [name]` preview and switch built-in themes (One Atom Dark, One Light, GitHub, Catppuccin, Tokyo Night, Dracula, Nord, Gruvbox, Rosé Pine, Monokai)\n\
 - `/mode [build|plan|ask]` show or set the mode; `/plan` and `/build` switch directly\n\
-- `/context` monitor accurate 1M context usage, provider-reported tokens, local breakdown, auto-compaction at ~950k, and largest messages\n\
+- `/profile [normal|economy|quality]` show or set the token profile: **normal** (default, no badge), **economy** (save tokens, lower quality), **quality** (higher quality, more tokens); non-normal profiles show a badge in the input title\n\
+- `/think [auto|off|minimal|low|medium|high|xhigh|max]` show the current thinking strength and supported levels for the active model, or set it (model-aware; DeepSeek aliases map to low/high/max)\n\
+- `/free` list OpenCode free models with their supported thinking strengths and caveats\n\
+- `/context` monitor context usage, provider-reported tokens, local breakdown, auto-compaction threshold, and largest messages\n\
 - `/compact` summarise earlier turns to free context\n\
 - `/new [title]` open a fresh session in a new tab · `/fork [title]` branch this conversation into a new tab\n\
 - `/tab [n|next|prev]` list or switch tabs · `/close` close the current tab (saved sessions stay on disk)\n\
@@ -3550,6 +3823,7 @@ pub fn age_label(updated_at: u64) -> String {
 mod tests {
     use super::*;
     use crate::api::{ChatMessage, ToolCall};
+    use crate::config::{Effort, ThinkingMode};
 
     #[test]
     fn formats_tokens_and_labels() {
@@ -4193,5 +4467,235 @@ mod tests {
         assert_eq!(app.session.parent_id.as_deref(), Some(a.id.as_str()));
         assert_eq!(app.session.title.as_deref(), Some("Forked branch"));
         assert_eq!(app.tabs[0].session.id, a.id);
+    }
+
+    #[test]
+    fn profile_slash_command_sets_profile_and_effective_limits() {
+        let (_dir, mut app) = new_test_app();
+        assert_eq!(app.config.profile, TokenProfile::Normal);
+
+        app.input.set_text("/profile");
+        app.start_turn();
+        match &app.overlay {
+            Some(Overlay::Info { title, body, .. }) => {
+                assert_eq!(title, "Token profile");
+                assert!(body.contains("normal"));
+                assert!(body.contains("economy"));
+                assert!(body.contains("quality"));
+                assert!(body.contains("SAVE TOKENS"));
+                assert!(body.contains("HIGH QUALITY"));
+                assert!(body.contains("450k"));
+            }
+            _ => panic!("expected token profile overlay"),
+        }
+        app.overlay = None;
+
+        app.input.set_text("/profile economy");
+        app.start_turn();
+        assert_eq!(app.config.profile, TokenProfile::Economy);
+        assert!(app
+            .toast
+            .as_ref()
+            .unwrap()
+            .text
+            .contains("Token profile: economy"));
+        assert!(std::fs::read_to_string(&app.paths.config_file)
+            .unwrap()
+            .contains("profile = \"economy\""));
+        let body = app.context_markdown();
+        assert!(body.contains("Triggers at 450k tokens"), "{body}");
+        assert!(
+            body.contains("Auto-compaction budget: 500k tokens"),
+            "{body}"
+        );
+        assert!(
+            body.contains("economy profile: 50% of the 1M window"),
+            "{body}"
+        );
+        assert!(body.contains("Token profile**: economy"), "{body}");
+
+        app.input.set_text("/tokens quality");
+        app.start_turn();
+        assert_eq!(app.config.profile, TokenProfile::Quality);
+        let body = app.context_markdown();
+        assert!(body.contains("Triggers at 950k tokens"), "{body}");
+        assert!(body.contains("Auto-compaction budget: 1M tokens"), "{body}");
+        assert!(
+            body.contains("automatic: 1M window minus 50k headroom = 950k trigger"),
+            "{body}"
+        );
+
+        app.input.set_text("/spend normal");
+        app.start_turn();
+        assert_eq!(app.config.profile, TokenProfile::Normal);
+        assert!(app.toast.as_ref().unwrap().text.contains("badge hidden"));
+
+        app.input.set_text("/profile nonsense");
+        app.start_turn();
+        assert_eq!(app.config.profile, TokenProfile::Normal);
+        assert!(app.toast.as_ref().unwrap().text.contains("invalid profile"));
+    }
+
+    #[test]
+    fn think_slash_command_shows_and_sets_model_aware_levels() {
+        let (_dir, mut app) = new_test_app();
+        app.input.set_text("/think");
+        app.start_turn();
+        match &app.overlay {
+            Some(Overlay::Info { title, body, .. }) => {
+                assert_eq!(title, "Thinking strength");
+                assert!(
+                    body.contains("Configured: `auto` · effective: `auto`"),
+                    "{body}"
+                );
+                assert!(
+                    body.contains("Supported levels for this model: `auto/low/high/max`"),
+                    "{body}"
+                );
+                assert!(body.contains("Token profile: `normal`"), "{body}");
+            }
+            _ => panic!("expected thinking overlay"),
+        }
+        app.overlay = None;
+
+        app.input.set_text("/think high");
+        app.start_turn();
+        assert_eq!(app.config.thinking, ThinkingMode::On);
+        assert_eq!(app.config.effort, Effort::High);
+        assert!(app.toast.as_ref().unwrap().text.contains("Thinking: high"));
+        let saved = std::fs::read_to_string(&app.paths.config_file).unwrap();
+        assert!(saved.contains("thinking = \"on\""), "{saved}");
+        assert!(saved.contains("effort = \"high\""), "{saved}");
+
+        // Unsupported level is rejected and does not alter the setting.
+        app.input.set_text("/think medium");
+        app.start_turn();
+        assert_eq!(app.config.effort, Effort::High);
+        let toast = &app.toast.as_ref().unwrap().text;
+        assert!(toast.contains("cannot set think 'medium'"), "{toast}");
+        assert!(toast.contains("auto/low/high/max"), "{toast}");
+
+        app.input.set_text("/think off");
+        app.start_turn();
+        assert_eq!(app.config.thinking, ThinkingMode::On);
+        assert!(app
+            .toast
+            .as_ref()
+            .unwrap()
+            .text
+            .contains("thinking off is not available"));
+
+        app.input.set_text("/think auto");
+        app.start_turn();
+        assert_eq!(app.config.thinking, ThinkingMode::Auto);
+        assert_eq!(app.config.effort, Effort::Auto);
+        assert!(app.toast.as_ref().unwrap().text.contains("Thinking: auto"));
+
+        // Directly selecting a free model switches to the pay-as-you-go plan
+        // and exposes that model's supported levels.
+        app.input.set_text("/model deepseek-v4.1-flash-free");
+        app.start_turn();
+        assert_eq!(app.config.provider, ProviderKind::OpenCode);
+        assert_eq!(app.config.opencode_plan, OpenCodePlan::Payg);
+        assert_eq!(app.config.model, "deepseek-v4.1-flash-free");
+        assert_eq!(app.config.thinking, ThinkingMode::Auto);
+        assert!(app
+            .toast
+            .as_ref()
+            .unwrap()
+            .text
+            .contains("pay-as-you-go for free models"));
+
+        app.input.set_text("/think");
+        app.start_turn();
+        match &app.overlay {
+            Some(Overlay::Info { body, .. }) => {
+                assert!(body.contains("auto/off/low/high/max"), "{body}");
+                assert!(body.contains("Model note:"), "{body}");
+            }
+            _ => panic!("expected thinking overlay"),
+        }
+        app.overlay = None;
+
+        app.input.set_text("/think off");
+        app.start_turn();
+        assert_eq!(app.config.thinking, ThinkingMode::Off);
+        assert!(app.toast.as_ref().unwrap().text.contains("Thinking: off"));
+        app.input.set_text("/think medium");
+        app.start_turn();
+        assert!(app
+            .toast
+            .as_ref()
+            .unwrap()
+            .text
+            .contains("auto/off/low/high/max"));
+        app.input.set_text("/think max");
+        app.start_turn();
+        assert_eq!(app.config.effort, Effort::Max);
+        assert_eq!(app.config.thinking, ThinkingMode::On);
+        assert!(app.toast.as_ref().unwrap().text.contains("Thinking: max"));
+    }
+
+    #[test]
+    fn free_slash_command_lists_free_models_and_picker_includes_them() {
+        let (_dir, mut app) = new_test_app();
+        app.input.set_text("/free");
+        app.start_turn();
+        let body = match &app.overlay {
+            Some(Overlay::Info { title, body, .. }) => {
+                assert_eq!(title, "OpenCode free models");
+                body.clone()
+            }
+            _ => panic!("expected free models overlay"),
+        };
+        for expected in [
+            "Big Pickle",
+            "`big-pickle`",
+            "DeepSeek V4.1 Flash Free",
+            "`deepseek-v4.1-flash-free`",
+            "auto/off/low/high/max",
+            "auto (fixed on)",
+            "Jev 1.13 Free",
+            "HTTP 403 or 429",
+            "Privacy",
+        ] {
+            assert!(body.contains(expected), "missing {expected:?} in:\n{body}");
+        }
+        app.overlay = None;
+
+        let choices = bundled_choices();
+        let free_indices = filtered_model_indices(&choices, "free");
+        assert_eq!(free_indices.len(), 10);
+        assert!(free_indices
+            .iter()
+            .all(|&index| choices[index].group == "OpenCode Free"));
+        let free_choice = choices[free_indices[0]].clone();
+        assert!(free_choice.note.contains("think "));
+
+        app.apply_model_choice(free_choice);
+        assert_eq!(app.config.provider, ProviderKind::OpenCode);
+        assert_eq!(app.config.opencode_plan, OpenCodePlan::Payg);
+        assert!(app.config.model == "big-pickle" || app.config.model.ends_with("-free"));
+        let toast = &app.toast.as_ref().unwrap().text;
+        assert!(toast.contains("OpenCode Free"), "{toast}");
+        assert!(toast.contains("free promo"), "{toast}");
+        assert_eq!(app.session.model, app.config.model);
+
+        // A free id on a non-OpenCode provider gets a targeted warning, and a
+        // free id on OpenCode Go switches to the pay-as-you-go plan.
+        app.config.provider = ProviderKind::DeepSeek;
+        app.config.opencode_plan = OpenCodePlan::Go;
+        app.set_model_direct("deepseek-v4.1-flash-free");
+        assert!(app
+            .toast
+            .as_ref()
+            .unwrap()
+            .text
+            .contains("need `/provider opencode payg`"));
+        app.config.provider = ProviderKind::OpenCode;
+        app.config.opencode_plan = OpenCodePlan::Go;
+        app.set_model_direct("hy4-flash-free");
+        assert_eq!(app.config.opencode_plan, OpenCodePlan::Payg);
+        assert!(app.toast.as_ref().unwrap().text.contains("pay-as-you-go"));
     }
 }

@@ -1681,8 +1681,9 @@ fn cli_doctor_and_models_refresh_against_mock_provider() {
         "/v1/models" => MockResponse::json(
             200,
             json!({"object": "list", "data": [
-                {"id": "deepseek-flash", "object": "model", "owned_by": "deepseek"},
-                {"id": "deepseek-v4-pro", "object": "model", "owned_by": "deepseek"}
+                {"id": "deepseek-flash", "object": "model", "owned_by": "deepseek", "capabilities": {"reasoning": {"supported": true, "toggle": true, "effort": ["low", "high", "max"]}}},
+                {"id": "deepseek-v4-pro", "object": "model", "owned_by": "deepseek"},
+                {"id": "deepseek-v4.1-flash-free", "object": "model", "owned_by": "opencode", "name": "DeepSeek Free", "limit": {"context": 200_000}, "capabilities": {"reasoning": {"supported": true, "toggle": true, "effort": ["low", "high", "max"]}}, "cost": {"text": {"input": {"price": 0}, "output": {"price": 0}}}}
             ]}),
         ),
         _ => MockResponse::json(404, json!({"error": {"message": "not found"}})),
@@ -1708,6 +1709,8 @@ fn cli_doctor_and_models_refresh_against_mock_provider() {
     let doctor_text = stdout_of(&doctor);
     assert!(doctor_text.contains("DeepSeek"));
     assert!(doctor_text.contains("present"));
+    assert!(doctor_text.contains("profile     normal"));
+    assert!(doctor_text.contains("effective think: auto"));
     assert!(doctor_text.contains("approval-only") || doctor_text.contains("off"));
     assert!(!doctor_text.contains("sk-cli-doctor-key-12345678"));
     assert!(doctor_text.contains("configuration looks healthy"));
@@ -1732,6 +1735,49 @@ fn cli_doctor_and_models_refresh_against_mock_provider() {
     assert!(models_text.contains("Live catalogue"));
     assert!(models_text.contains("deepseek-v4-pro"));
     assert!(models_text.contains("glm-5.3")); // bundled presets still listed
+    assert!(
+        models_text.contains("think: auto/off/low/high/max"),
+        "{models_text}"
+    );
+    assert!(models_text.contains("OpenCode Free"), "{models_text}");
+    assert!(
+        models_text.contains("deepseek-v4.1-flash-free"),
+        "{models_text}"
+    );
+    assert!(
+        models_text.contains("think auto/off/low/high/max"),
+        "{models_text}"
+    );
+    assert!(models_text.contains(" · free"), "{models_text}");
+    assert!(models_text.contains("Jev 1.13 Free"), "{models_text}");
+
+    // Profile setting via CLI persists and is reported by doctor.
+    let set_profile = fx.run_cli(&["config", "set", "profile", "economy"], None);
+    assert!(
+        set_profile.status.success(),
+        "stderr: {}",
+        stderr_of(&set_profile)
+    );
+    assert!(stdout_of(&set_profile).contains("Saved profile = economy"));
+    let saved_config = std::fs::read_to_string(fx.aster_home.join("config.toml")).unwrap();
+    assert!(
+        saved_config.contains("profile = \"economy\""),
+        "{saved_config}"
+    );
+    let doctor_economy = fx.run_cli(&["doctor"], None);
+    let doctor_economy_text = stdout_of(&doctor_economy);
+    assert!(
+        doctor_economy_text.contains("profile     economy"),
+        "{doctor_economy_text}"
+    );
+    assert!(
+        doctor_economy_text.contains("effective think: off"),
+        "{doctor_economy_text}"
+    );
+    assert!(
+        doctor_economy_text.contains("effective budget 500K tokens"),
+        "{doctor_economy_text}"
+    );
 }
 
 #[test]
@@ -2428,4 +2474,158 @@ fn failed_compaction_summary_trims_and_continues_the_same_turn() {
             .is_some_and(|text| text.starts_with("Summary of earlier conversation"))
     }));
     assert_eq!(wire.last().unwrap()["content"], "final question");
+}
+
+#[test]
+fn token_profiles_change_outgoing_reasoning_and_keep_normal_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = test_paths(dir.path());
+    let ws = test_workspace(dir.path());
+    write_key(
+        &paths,
+        ProviderKind::OpenCode,
+        "oc_sk_test_profile_key_1234567890",
+    );
+    let server = MockServer::new(Arc::new(|request, _index| {
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        let reply = match body["reasoning_effort"].as_str() {
+            Some("low") => "reply low",
+            Some("max") => "reply max",
+            Some(other) => panic!("unexpected reasoning_effort {other}"),
+            None => "reply normal",
+        };
+        final_text_stream(
+            reply,
+            json!({"prompt_tokens": 20, "completion_tokens": 3, "total_tokens": 23}),
+        )
+    }));
+
+    for (profile, expected_reply, expect_reasoning) in [
+        (aster::config::TokenProfile::Normal, "reply normal", None),
+        (
+            aster::config::TokenProfile::Economy,
+            "reply low",
+            Some("low"),
+        ),
+        (
+            aster::config::TokenProfile::Quality,
+            "reply max",
+            Some("max"),
+        ),
+    ] {
+        let config = Config {
+            provider: ProviderKind::OpenCode,
+            opencode_plan: OpenCodePlan::Go,
+            model: "glm-5.3".to_owned(),
+            opencode_base_url: format!("{}/inference/go", server.origin()),
+            profile,
+            mode: Mode::Build,
+            max_retries: 0,
+            sandbox: SandboxMode::Off,
+            ..Config::default()
+        };
+        let session = Session::new(&ws, ProviderKind::OpenCode, OpenCodePlan::Go, "glm-5.3");
+        let request = TurnRequest {
+            config,
+            paths: paths.clone(),
+            workspace: ws.clone(),
+            session,
+            kind: TurnKind::Chat,
+            input: Some(format!("profile {}", profile.as_str())),
+        };
+        let report = run_turn(request, auto_approver(), Arc::new(AtomicBool::new(false)));
+        assert_eq!(report.outcome, TurnOutcome::Completed, "{:?}", report.error);
+        assert_eq!(report.deltas, expected_reply);
+        let requests = server.requests();
+        let body = requests.last().unwrap().json();
+        assert!(body.get("thinking").is_none());
+        assert_eq!(
+            body.get("reasoning_effort").and_then(Value::as_str),
+            expect_reasoning,
+            "profile {} body: {body}",
+            profile.as_str()
+        );
+    }
+}
+
+#[test]
+fn deepseek_profile_and_explicit_think_strength_shape_requests() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = test_paths(dir.path());
+    let ws = test_workspace(dir.path());
+    write_key(
+        &paths,
+        ProviderKind::DeepSeek,
+        "sk-test-think-key-1234567890",
+    );
+    let server = MockServer::new(Arc::new(|_request, _index| {
+        final_text_stream(
+            "ok",
+            json!({"prompt_tokens": 20, "completion_tokens": 2, "total_tokens": 22}),
+        )
+    }));
+    let run = |label: &str, profile: aster::config::TokenProfile, think: Option<&str>| {
+        let mut config = deepseek_config(&server);
+        config.model = "deepseek-flash".to_owned();
+        config.profile = profile;
+        if let Some(level) = think {
+            config
+                .set_think(level)
+                .unwrap_or_else(|error| panic!("set_think({level}) failed: {error}"));
+        }
+        let session = Session::new(
+            &ws,
+            ProviderKind::DeepSeek,
+            OpenCodePlan::Go,
+            "deepseek-flash",
+        );
+        let request = TurnRequest {
+            config,
+            paths: paths.clone(),
+            workspace: ws.clone(),
+            session,
+            kind: TurnKind::Chat,
+            input: Some(format!("question {label}")),
+        };
+        let report = run_turn(request, auto_approver(), Arc::new(AtomicBool::new(false)));
+        assert_eq!(report.outcome, TurnOutcome::Completed, "{:?}", report.error);
+        server.requests().last().unwrap().json()
+    };
+
+    let normal = run("normal", aster::config::TokenProfile::Normal, None);
+    assert!(normal.get("thinking").is_none());
+    assert!(normal.get("reasoning_effort").is_none());
+
+    let economy = run("economy", aster::config::TokenProfile::Economy, None);
+    assert_eq!(economy["thinking"]["type"], "disabled");
+    assert!(economy.get("reasoning_effort").is_none());
+
+    let quality = run("quality", aster::config::TokenProfile::Quality, None);
+    assert_eq!(quality["thinking"]["type"], "enabled");
+    assert_eq!(quality["reasoning_effort"], "max");
+
+    // Explicit think overrides the profile's automatic reasoning choice.
+    let explicit = run(
+        "economy-explicit",
+        aster::config::TokenProfile::Economy,
+        Some("high"),
+    );
+    assert_eq!(explicit["thinking"]["type"], "enabled");
+    assert_eq!(explicit["reasoning_effort"], "high");
+
+    let medium = run(
+        "aliases",
+        aster::config::TokenProfile::Normal,
+        Some("medium"),
+    );
+    assert_eq!(medium["thinking"]["type"], "enabled");
+    assert_eq!(medium["reasoning_effort"], "high");
+
+    let off = run(
+        "explicit-off",
+        aster::config::TokenProfile::Quality,
+        Some("off"),
+    );
+    assert_eq!(off["thinking"]["type"], "disabled");
+    assert!(off.get("reasoning_effort").is_none());
 }

@@ -2,6 +2,76 @@
 
 All notable changes to Aster are documented in this file.
 
+## [0.4.0] — 2026-12-19
+
+Token profiles, model-aware thinking controls, and OpenCode free-model reference.
+
+### Added
+
+- **Token profiles (`normal` / `economy` / `quality`)**
+  - `normal` (default) preserves the existing behaviour and shows **no profile
+    badge**.
+  - `economy` saves tokens and accepts lower quality: automatic thinking becomes
+    `off` or the lowest supported level, the auto-compaction budget is halved
+    (500k / 450k trigger on a 1M window; 90k trigger on a 200k model), tool
+    output is capped at 12k characters, and steps are halved (max 16). Shows a
+    **`SAVE TOKENS`** badge in the input title.
+  - `quality` spends more tokens for higher quality: automatic thinking becomes
+    the highest supported level, the full model budget is kept, tool output is
+    raised to at least 48k characters, and steps are doubled (up to 100). Shows
+    a **`HIGH QUALITY`** badge in the input title.
+  - Configure via `/profile [normal|economy|quality]` (aliases `/tokens`,
+    `/spend`), `profile` in `config.toml`, `aster config set profile ...`, or
+    `--profile` on `chat`/`run`. `/profile` without arguments opens a guide
+    with the effective limits.
+- **Model-aware thinking strength display and controls**
+  - The input title always shows the effective thinking label (`think auto`,
+    `think off`, `think low`, `think high`, `think max`, …); `/status`,
+    `/context`, `/profile`, `/think`, model-picker rows, and `aster models`
+    show configured/effective/supported levels.
+  - `/think [auto|off|minimal|low|medium|high|xhigh|max]` (aliases `/thinking`,
+    `/effort`) validates against the active model's capabilities and reports
+    actionable errors with the supported levels. DeepSeek aliases map
+    canonically; OpenCode sends `reasoning_effort` only when supported and
+    clamps cross-model settings to the nearest supported level.
+  - Added `Effort::Minimal` for OpenCode models that support `minimal`.
+- **OpenCode free models listed with thinking strengths**
+  - Bundled 2026-12-19 public-catalogue snapshot: 10 free chat models (Big
+    Pickle, MiMo-V2.6-Flash Free, DeepSeek V4.1 Flash Free, Iceman Free,
+    Nemotron 3.5 Super VL/Lightning Free, Hy4 flash Free, SubQ Savant 1.4
+    Free, Muse Ember 1.1 Free, Flint 1.1 Free) plus decision-only Jev 1.13
+    Free. Each lists context window, supported thinking levels, and privacy
+    notes.
+  - `/free` overlay, a new **OpenCode Free** model-picker group, `/model`
+    selection that switches to the pay-as-you-go endpoint, `/free` warning
+    toasts, and free-model error hints (OpenCode normally restricts free-tier
+    chat models to its own client and returns 403/429 to other clients).
+  - `aster models` now prints a `think:` column, a free-models section, and
+    non-chat free entries; `aster models --refresh` parses live
+    `capabilities.reasoning`, `cost` free flags, and tool support, printing
+    `think …` and `free` markers.
+- **Model capability accuracy**
+  - Bundled presets now carry reasoning capabilities and corrected context
+    windows from the live catalogue (`qwen3.8-max` 262k, `minimax-m3` 512k,
+    `mistral-large-4` 524k, Kimi 1,048,576, free models 200k–4.19M).
+  - Automatic compaction keeps 50k headroom on 1M+ budgets and 10% headroom on
+    smaller windows (for example 180k trigger on a 200k model).
+  - `aster doctor` reports profile, effective thinking, window/budget/trigger,
+    and effective limits.
+
+### Changed
+
+- Profile limits apply to actual request shaping: effective `max_steps`,
+  `max_tool_output`, context budget/threshold, and resolved thinking request.
+  Explicit `/think` settings override profile automatic thinking while the
+  other limits still follow the profile.
+- OpenCode requests never send unsupported `reasoning_effort` levels; `none`
+  is sent only for toggle-capable or `none`-supporting models (and unknown
+  custom ids on explicit off). Fixed-reasoning models never receive effort
+  fields.
+- Version bumped to `0.4.0`; release archives in `dist/` rebuilt for
+  `x86_64` (macOS 10.15+) and `aarch64` (macOS 11+).
+
 ## [0.3.0] — 2026-12-19
 
 A session, mouse, and context-accuracy release.
