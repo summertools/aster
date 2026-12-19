@@ -6,97 +6,252 @@ on:
       - "v[0-9]*"
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
 
 jobs:
   validate:
-    name: Validate and test
-    runs-on: ubuntu-latest
+    name: Validate tag and run checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - name: Check out
         uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
 
-      - name: Check tag matches Cargo.toml
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Validate tag, manifest, lockfile, and changelog
         shell: bash
         run: |
+          set -euo pipefail
           version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
           test -n "$version"
-          test "${GITHUB_REF_NAME#v}" = "$version"
-          echo "Releasing aster v$version"
+          test "${GITHUB_REF_NAME}" = "v${version}"
+          lock_version="$(awk '/^name = "aster"$/{seen=1; next} seen && /^version = /{gsub(/[",]/, ""); print $3; exit}' Cargo.lock)"
+          test "${lock_version}" = "${version}"
+          grep -q "^## \[${version}\]" CHANGELOG.md
+          echo "Releasing aster v${version}"
 
-      - name: Test
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (deny warnings)
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Tests
         run: cargo test --locked --all-targets
 
   build-macos:
     name: Build ${{ matrix.label }}
     needs: validate
-    runs-on: macos-15
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         include:
           - target: x86_64-apple-darwin
+            os: macos-15-intel
             label: x86_64
             deployment: "10.15"
           - target: aarch64-apple-darwin
+            os: macos-15
             label: aarch64
             deployment: "11.0"
     steps:
       - name: Check out
         uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
 
-      - name: Build
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Resolve version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          test -n "$version"
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+
+      - name: Build release binary
+        shell: bash
         env:
           MACOSX_DEPLOYMENT_TARGET: ${{ matrix.deployment }}
         run: |
-          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
-          cargo build --release --locked --target "${{ matrix.target }}"
+          set -euo pipefail
+          cargo build --locked --release --target "${{ matrix.target }}"
+          bin="target/${{ matrix.target }}/release/aster"
+          "$bin" --version | tee /tmp/aster-version.txt
+          grep -Fq "aster ${{ steps.version.outputs.version }}" /tmp/aster-version.txt
+
+      - name: Verify architecture and minimum macOS version
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="target/${{ matrix.target }}/release/aster"
+          arch="$(lipo -archs "$bin")"
+          case "${{ matrix.target }}" in
+            x86_64-apple-darwin) test "${arch}" = "x86_64" ;;
+            aarch64-apple-darwin) test "${arch}" = "arm64" ;;
+            *) echo "unexpected target: ${{ matrix.target }}" >&2; exit 1 ;;
+          esac
+          minos="$(otool -l "$bin" | awk '/minos/ {print $2; exit}')"
+          echo "architecture=${arch} minimum macOS=${minos}"
+          test "${minos}" = "${{ matrix.deployment }}"
+
+      - name: Package archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${{ steps.version.outputs.version }}"
+          bin="target/${{ matrix.target }}/release/aster"
+          stage="$(mktemp -d)"
+          trap 'rm -rf "${stage}"' EXIT
+          cp "${bin}" "${stage}/aster"
+          chmod 0755 "${stage}/aster"
           mkdir -p dist
-          cp "target/${{ matrix.target }}/release/aster" dist/aster
-          tar -czf "dist/aster-v${version}-macos-${{ matrix.label }}.tar.gz" -C dist aster
-          rm dist/aster
-          otool -l "target/${{ matrix.target }}/release/aster" | awk '/minos/ {print "minimum macOS:", $2; exit}'
+          archive="dist/aster-v${version}-macos-${{ matrix.label }}.tar.gz"
+          tar -czf "${archive}" -C "${stage}" aster
+          test "$(tar -tzf "${archive}")" = "aster"
+          ls -lh "${archive}"
+
+      - name: Smoke-test install.sh
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${{ steps.version.outputs.version }}"
+          (cd dist && shasum -a 256 "aster-v${version}-macos-${{ matrix.label }}.tar.gz" > SHA256SUMS)
+          install_dir="${RUNNER_TEMP}/aster-install"
+          ASTER_BIN_DIR="${install_dir}" sh install.sh
+          "${install_dir}/aster" --version | grep -Fq "aster ${version}"
 
       - name: Upload archive
         uses: actions/upload-artifact@v4
         with:
-          name: macos-${{ matrix.label }}
-          path: dist/aster-v*-macos-${{ matrix.label }}.tar.gz
+          name: aster-${{ matrix.label }}
+          path: dist/aster-v${{ steps.version.outputs.version }}-macos-${{ matrix.label }}.tar.gz
           if-no-files-found: error
+          retention-days: 7
 
   publish:
     name: Publish GitHub release
     needs: build-macos
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
     steps:
-      - name: Check out
-        uses: actions/checkout@v6
-
       - name: Download archives
         uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
 
-      - name: Create checksums
+      - name: Verify archives and create checksums
+        shell: bash
         run: |
+          set -euo pipefail
           cd dist
-          sha256sum aster-v*-macos-*.tar.gz > SHA256SUMS
+          shopt -s nullglob
+          archives=(aster-*-macos-*.tar.gz)
+          test "${#archives[@]}" -eq 2
+          expected_x86="aster-${GITHUB_REF_NAME}-macos-x86_64.tar.gz"
+          expected_arm="aster-${GITHUB_REF_NAME}-macos-aarch64.tar.gz"
+          test -f "${expected_x86}"
+          test -f "${expected_arm}"
+          for archive in "${archives[@]}"; do
+            test -s "${archive}"
+            test "$(tar -tzf "${archive}")" = "aster"
+          done
+          sha256sum "${expected_arm}" "${expected_x86}" > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          cat SHA256SUMS
 
-      - name: Create release
+      - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
           name: aster ${{ github.ref_name }}
           files: |
-            dist/aster-v*-macos-*.tar.gz
+            dist/aster-${{ github.ref_name }}-macos-x86_64.tar.gz
+            dist/aster-${{ github.ref_name }}-macos-aarch64.tar.gz
             dist/SHA256SUMS
           generate_release_notes: true
           fail_on_unmatched_files: true
+
+      - name: Verify published release assets
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          tag = os.environ["GITHUB_REF_NAME"]
+          token = os.environ["GITHUB_TOKEN"]
+          url = f"https://api.github.com/repos/{repo}/releases/tags/{urllib.parse.quote(tag)}"
+          expected = sorted(
+              [
+                  "SHA256SUMS",
+                  f"aster-{tag}-macos-aarch64.tar.gz",
+                  f"aster-{tag}-macos-x86_64.tar.gz",
+              ]
+          )
+          names = []
+          release = {}
+          last_error = None
+          for attempt in range(1, 7):
+              request = urllib.request.Request(
+                  url,
+                  headers={
+                      "Accept": "application/vnd.github+json",
+                      "Authorization": f"Bearer {token}",
+                      "User-Agent": "aster-release-verify",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                  },
+              )
+              try:
+                  with urllib.request.urlopen(request, timeout=30) as response:
+                      release = json.load(response)
+                  names = sorted(asset["name"] for asset in release.get("assets", []))
+                  if names == expected and release.get("draft") is False:
+                      break
+              except (urllib.error.HTTPError, urllib.error.URLError) as error:
+                  last_error = error
+              print(f"waiting for release assets ({attempt}/6): {names or last_error}")
+              time.sleep(3)
+          assert names == expected, f"unexpected release assets: {names} ({last_error})"
+          assert release.get("draft") is False, "release is still a draft"
+          print("Verified release assets:", ", ".join(names))
+          PY

@@ -4,34 +4,80 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
 jobs:
-  test:
-    name: Test ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-15, macos-15-intel]
+  lint:
+    name: Format, clippy, and tests (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - name: Check out
         uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
 
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
       - name: Format check
-        if: matrix.os == 'ubuntu-latest'
         run: cargo fmt --all -- --check
 
-      - name: Clippy
-        if: matrix.os == 'ubuntu-latest'
+      - name: Clippy (deny warnings)
         run: cargo clippy --locked --all-targets -- -D warnings
 
-      - name: Test
+      - name: Tests
         run: cargo test --locked --all-targets
+
+  macos:
+    name: Test ${{ matrix.label }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            label: macOS 15 arm64
+            deployment: "11.0"
+          - os: macos-15-intel
+            label: macOS 15 Intel
+            deployment: "10.15"
+    steps:
+      - name: Check out
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Tests
+        run: cargo test --locked --all-targets
+
+      - name: Release build smoke test
+        env:
+          MACOSX_DEPLOYMENT_TARGET: ${{ matrix.deployment }}
+        run: |
+          set -euo pipefail
+          cargo build --locked --release
+          ./target/release/aster --version

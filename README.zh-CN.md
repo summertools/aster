@@ -2,7 +2,7 @@
 
 **用 Rust 编写的优雅、完整、安全的终端编码 Agent —— 支持 DeepSeek 官方 API 与 OpenCode，专为 macOS Intel 10.15 Catalina 打造。**
 
-[English](README.md) | 简体中文
+[English](README.md) | 简体中文 | [GitHub](https://github.com/summertools/aster)
 
 `aster` 是一个单文件原生二进制终端编码 Agent，面向无法安装现代 Node.js / Bun
 运行时的老 Mac（尤其是 **macOS 10.15 Catalina Intel**）。它不需要 Node.js、Bun
@@ -923,6 +923,35 @@ sh scripts/build-release.sh
   主题实时预览、`Ctrl+J` 多行输入、`Tab` 切换 BUILD/PLAN 并持久化、精确 `/context`、
   `/fork`、`/rename`、`/export`、`/sessions`、`/new`、`/tab`、`/close` 与实时标签
   切换、SGR 鼠标滚轮/点击、`Esc` 取消与恢复、`/quit`。
+
+### CI/CD（GitHub Actions）
+
+- **`.github/workflows/ci.yml`**：在 push 到 `main`、Pull Request 与手动触发时运行，
+  默认只读权限、concurrency 取消过期运行、Cargo 缓存与超时限制：
+  - `ubuntu-24.04`：`cargo fmt --all -- --check`、`cargo clippy --locked
+    --all-targets -- -D warnings`、`cargo test --locked --all-targets`。
+  - `macos-15`（arm64）与 `macos-15-intel`（x86_64）：完整测试套件，以及
+    Release 构建冒烟测试（`cargo build --locked --release` 与 `aster --version`）。
+- **`.github/workflows/release.yml`**：推送 `v[X.Y.Z]` 标签时触发：
+  1. **校验**（`ubuntu-24.04`）：标签必须等于 `v` + `Cargo.toml` 版本，
+     `Cargo.lock` 版本一致，`CHANGELOG.md` 存在对应章节；随后通过 fmt、clippy
+     与全部测试。
+  2. **原生构建**：`macos-15-intel`（`x86_64-apple-darwin`，最低 macOS `10.15`）
+     与 `macos-15`（`aarch64-apple-darwin`，最低 macOS `11.0`）分别构建，校验
+     `aster --version`、`lipo` 架构与 `otool -l` 的 `minos`，打包仅含常规文件
+     `aster` 的归档，并在临时目录用 `SHA256SUMS` 冒烟测试 `install.sh`。
+  3. **发布**（仅该 job 拥有 `contents: write`）：校验两个归档名称、每个归档只含
+     `aster`，生成排序后的 `SHA256SUMS`，发布 GitHub Release 并通过 GitHub API
+     校验 Release 非草稿且附件恰为两个归档与 `SHA256SUMS`。
+- 本地发布流程：
+
+  ```sh
+  # 1. 更新 Cargo.toml/Cargo.lock、CHANGELOG.md 与 README 中的版本和 dist 名称
+  sh scripts/build-release.sh        # 可选：同步仓库内 dist/ 镜像
+  git commit -am "vX.Y.Z"
+  git tag -a "vX.Y.Z" -m "aster vX.Y.Z"
+  git push origin main "vX.Y.Z"      # 推送标签触发 Release workflow
+  ```
 
 ## 项目结构
 

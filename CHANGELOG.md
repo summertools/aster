@@ -33,6 +33,18 @@ All notable changes to Aster are documented in this file.
 
 - Version bumped to `0.4.1`; release archives in `dist/` rebuilt for
   `x86_64` (macOS 10.15+) and `aarch64` (macOS 11+).
+- Repository metadata now points to `https://github.com/summertools/aster`
+  (`Cargo.toml` `repository`, local `origin` remote updated).
+- **GitHub Actions CI/CD hardened** (`.github/workflows/ci.yml` and
+  `release.yml`): pinned runner labels (`ubuntu-24.04`, `macos-15`,
+  `macos-15-intel`), Cargo caching, read-only default permissions with
+  write access scoped only to the publish job, `persist-credentials: false`,
+  concurrency groups, and per-job timeouts. The release workflow validates the
+  tag against `Cargo.toml`/`Cargo.lock`/`CHANGELOG.md`, runs fmt/clippy/tests,
+  builds each macOS archive natively, verifies version/architecture/minimum
+  macOS (`10.15`/`11.0`), smoke-tests `install.sh` with checksums, publishes
+  both archives plus `SHA256SUMS`, and verifies the published release assets
+  through the GitHub API. See `README.md` → Development → CI/CD.
 
 ## [0.4.0] — 2026-12-19
 

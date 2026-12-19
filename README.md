@@ -2,7 +2,7 @@
 
 **A calm, secure terminal coding agent in Rust — for DeepSeek, OpenCode, and every Mac (including Intel Catalina).**
 
-English | [简体中文](README.zh-CN.md)
+English | [简体中文](README.zh-CN.md) | [GitHub](https://github.com/summertools/aster)
 
 `aster` is a single native binary coding agent for developers whose machines
 cannot run the current generation of Node.js/Bun-based agents. It targets
@@ -1107,6 +1107,41 @@ live preview, `Ctrl+J` multi-line input, `Tab` BUILD↔PLAN toggling with
 persisted config, accurate `/context`, `/fork`, `/rename`, `/export`,
 `/sessions`, `/new`, `/tab`, `/close` and live tabs, SGR mouse wheel/click
 handling, cancellation with `Esc`, resume, and `/quit`.
+
+### CI/CD (GitHub Actions)
+
+- **`.github/workflows/ci.yml`** runs on pushes to `main`, pull requests, and
+  manual dispatch with read-only permissions, a concurrency group that cancels
+  stale runs, Cargo caching, and timeouts:
+  - `ubuntu-24.04`: `cargo fmt --all -- --check`, `cargo clippy --locked
+    --all-targets -- -D warnings`, and `cargo test --locked --all-targets`.
+  - `macos-15` (arm64) and `macos-15-intel` (x86_64): full test suite plus a
+    release-build smoke test (`cargo build --locked --release` and
+    `aster --version`).
+- **`.github/workflows/release.yml`** runs when a `v[X.Y.Z]` tag is pushed:
+  1. **Validate** on `ubuntu-24.04`: the tag must equal `v` + `Cargo.toml`
+     version, `Cargo.lock` must record the same version, `CHANGELOG.md` must
+     contain the matching section, then fmt, clippy, and tests must pass.
+  2. **Build** natively on `macos-15-intel` (`x86_64-apple-darwin`, min macOS
+     `10.15`) and `macos-15` (`aarch64-apple-darwin`, min macOS `11.0`):
+     verifies `aster --version`, architecture via `lipo`, `minos` via
+     `otool -l`, packages a single regular `aster` into
+     `aster-v<version>-macos-<arch>.tar.gz`, and smoke-tests `install.sh`
+     with SHA-256 verification into a temporary directory.
+  3. **Publish** (only this job has `contents: write`): downloads both
+     archives, asserts exactly the two expected archives and that each
+     contains only `aster`, writes sorted `SHA256SUMS`, publishes the GitHub
+     Release with generated notes, then verifies the release is not a draft
+     and lists exactly both archives plus `SHA256SUMS` via the GitHub API.
+- To cut a release locally:
+
+  ```sh
+  # 1. Update version in Cargo.toml/Cargo.lock, CHANGELOG.md and README dist names
+  sh scripts/build-release.sh        # optional: refresh tracked dist/ mirrors
+  git commit -am "vX.Y.Z"
+  git tag -a "vX.Y.Z" -m "aster vX.Y.Z"
+  git push origin main "vX.Y.Z"      # tag push triggers the Release workflow
+  ```
 
 ## Project layout
 

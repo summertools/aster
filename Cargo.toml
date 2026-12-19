@@ -6,6 +6,7 @@ rust-version = "1.89"
 description = "A calm, secure terminal coding agent in Rust — built for macOS, including Intel Catalina"
 license = "MIT"
 readme = "README.md"
+repository = "https://github.com/summertools/aster"
 keywords = ["agent", "coding", "tui", "terminal", "deepseek"]
 categories = ["command-line-utilities", "development-tools"]
 
