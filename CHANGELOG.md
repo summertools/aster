@@ -2,6 +2,39 @@
 
 All notable changes to Aster are documented in this file.
 
+## [0.4.2] — 2026-12-20
+
+### Added
+
+- **Floating clickable `↓ Jump to latest` button** — while the transcript is
+  scrolled away from the bottom, a high-contrast pill is rendered in the
+  bottom-right corner of the transcript and recorded as a mouse hit region.
+  Clicking it jumps to the newest output (including the currently streaming
+  agent output) and resumes auto-follow. The button disappears once at the
+  bottom and is not shown in normal follow mode. Keyboard `Ctrl+End` and
+  scrolling all the way down do the same.
+
+### Fixed
+
+- **Streaming output no longer drags a scrolled-up viewport down** — the
+  transcript scroll state now tracks an absolute top line (`scroll_top`)
+  instead of a distance from the bottom. While `follow_bottom` is false, the
+  viewport stays pinned to the same content lines as the agent appends new
+  output; it only resumes auto-follow when the user scrolls to the bottom
+  (wheel/PageDown), presses `Ctrl+End`, or clicks `↓ Jump to latest`.
+- **Turn completion no longer yanks the view to the bottom** — finishing,
+  cancelling, or erroring an active turn preserves the user's scroll position
+  instead of forcing `follow_bottom = true`.
+- **Scroll position is preserved per tab** through `OpenTab.scroll_top` /
+  `follow_bottom`; terminal resize keeps the anchored top line when scrolled
+  up and stays at the bottom while following.
+- Footer scrolled hints now point to the clickable button and `Ctrl+End`.
+
+### Changed
+
+- Version bumped to `0.4.2`; release archives in `dist/` rebuilt for
+  `x86_64` (macOS 10.15+) and `aarch64` (macOS 11+).
+
 ## [0.4.1] — 2026-12-19
 
 ### Fixed

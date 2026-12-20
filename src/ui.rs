@@ -482,20 +482,23 @@ fn render_transcript(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme
     let view_height = inner.height as usize;
     app.chat_view_height = view_height;
     let total = lines.len();
-    let max_scroll = total.saturating_sub(view_height);
-    if !app.follow_bottom {
-        app.scroll_from_bottom = app.scroll_from_bottom.min(max_scroll);
-        if app.scroll_from_bottom == 0 {
+    app.chat_total_lines = total;
+    let max_top = total.saturating_sub(view_height);
+    let start = if app.follow_bottom {
+        app.scroll_top = max_top;
+        max_top
+    } else {
+        // Keep the absolute top line anchored: appending streamed output grows
+        // `total`/`max_top`, not the viewport start. Only reaching the bottom
+        // (explicitly via scroll/jump, or because the transcript shrank)
+        // resumes auto-follow.
+        let top = app.scroll_top.min(max_top);
+        app.scroll_top = top;
+        if top >= max_top {
             app.follow_bottom = true;
         }
-    }
-    let offset = if app.follow_bottom {
-        0
-    } else {
-        app.scroll_from_bottom.min(max_scroll)
+        top
     };
-    let end = total.saturating_sub(offset);
-    let start = end.saturating_sub(view_height);
     let visible: Vec<Line<'static>> = lines.into_iter().skip(start).take(view_height).collect();
     let text_rect = Rect {
         x: inner.x + 1,
@@ -509,6 +512,48 @@ fn render_transcript(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme
             let y = text_rect.y + (line_index - start) as u16;
             let rect = Rect::new(text_rect.x, y, text_rect.width, 1);
             app.hit_regions.transcript_hits.push((rect, hit));
+        }
+    }
+
+    // Floating clickable "Jump to latest" pill shown whenever the user has
+    // scrolled away from the live output. Rendered last so it sits above the
+    // transcript text in the bottom-right corner.
+    if !app.follow_bottom && total > view_height && text_rect.height > 0 {
+        let available = text_rect.width as usize;
+        let full_label = " ↓ Jump to latest ";
+        let short_label = " ↓ Latest ";
+        let label = if UnicodeWidthStr::width(full_label) <= available {
+            Some(full_label)
+        } else if UnicodeWidthStr::width(short_label) <= available {
+            Some(short_label)
+        } else {
+            None
+        };
+        if let Some(label) = label {
+            let button_width = UnicodeWidthStr::width(label) as u16;
+            let rect = Rect::new(
+                text_rect
+                    .x
+                    .saturating_add(text_rect.width.saturating_sub(button_width)),
+                text_rect
+                    .y
+                    .saturating_add(text_rect.height.saturating_sub(1)),
+                button_width,
+                1,
+            );
+            let style = if theme.minimal {
+                Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+            } else {
+                Style::default()
+                    .fg(theme.bg)
+                    .bg(theme.accent)
+                    .add_modifier(Modifier::BOLD)
+            };
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(label, style))).style(style),
+                rect,
+            );
+            app.hit_regions.jump_bottom = Some(rect);
         }
     }
 }
@@ -1464,7 +1509,7 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
             ];
             if !app.follow_bottom {
                 spans.push(Span::styled(
-                    "  ·  ↑ scrolled (Ctrl+End bottom)",
+                    "  ·  ↑ scrolled · ↓ Jump to latest / Ctrl+End",
                     base.fg(theme.warn),
                 ));
             }
@@ -1478,7 +1523,7 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
         )];
         if !app.follow_bottom {
             spans.push(Span::styled(
-                "   ↑ scrolled · Ctrl+End bottom",
+                "   ↑ scrolled · ↓ Jump to latest / Ctrl+End",
                 base.fg(theme.warn),
             ));
         }
@@ -1490,7 +1535,7 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
         )];
         if !app.follow_bottom {
             spans = vec![Span::styled(
-                " ↑ scrolled · PgDn or Ctrl+End to return to the latest output",
+                " ↑ scrolled · click ↓ Jump to latest or press PgDn / Ctrl+End",
                 base.fg(theme.warn),
             )];
         }
@@ -2761,10 +2806,12 @@ mod tests {
             }));
         let output = draw(&mut app, 110, 26);
         assert!(output.contains("Esc cancel"));
-        app.follow_bottom = false;
-        app.scroll_from_bottom = 2;
+        app.scroll_up(2);
+        assert!(!app.follow_bottom);
         let output = draw(&mut app, 110, 26);
         assert!(output.contains("scrolled"));
+        assert!(output.contains("Jump to latest"));
+        assert!(app.hit_regions.jump_bottom.is_some());
     }
 
     #[test]
@@ -3092,14 +3139,18 @@ mod tests {
         assert!(app.chat_view_height > 0);
         wheel(&mut app, true);
         assert!(!app.follow_bottom);
-        assert!(app.scroll_from_bottom > 0);
+        assert!(app.scroll_top < app.chat_total_lines);
         let output = draw(&mut app, 100, 24);
         assert!(output.contains("scrolled"));
+        assert!(output.contains("Jump to latest"));
         for _ in 0..500 {
             wheel(&mut app, false);
         }
         assert!(app.follow_bottom);
-        assert_eq!(app.scroll_from_bottom, 0);
+        assert_eq!(
+            app.scroll_top,
+            app.chat_total_lines.saturating_sub(app.chat_view_height)
+        );
 
         // Wheel scrolls info overlays.
         let body = (0..60)
@@ -3333,5 +3384,90 @@ mod tests {
         let output = draw(&mut app, 120, 30);
         assert!(output.contains("think auto"), "{output}");
         assert!(output.contains("2.1k/200k"), "{output}");
+    }
+
+    #[test]
+    fn streaming_does_not_scroll_a_scrolled_up_view_and_jump_button_follows_latest() {
+        let (_dir, mut app) = test_app();
+        for index in 0..20 {
+            app.blocks.push(TranscriptBlock::User {
+                text: format!("history message number {index}"),
+            });
+        }
+        let output = draw(&mut app, 100, 24);
+        assert!(app.follow_bottom);
+        assert!(output.contains("history message number 19"));
+        assert!(app.hit_regions.jump_bottom.is_none());
+        assert!(!output.contains("Jump to latest"));
+
+        // Scroll up with the wheel: the button appears and the top line is anchored.
+        wheel(&mut app, true);
+        assert!(!app.follow_bottom);
+        let output = draw(&mut app, 100, 24);
+        assert!(output.contains("Jump to latest"));
+        let button = app.hit_regions.jump_bottom.expect("jump button hitbox");
+        let anchor = app.scroll_top;
+        assert!(anchor < app.chat_total_lines.saturating_sub(app.chat_view_height));
+
+        // Agent streams new content below the viewport: the viewport must not move.
+        app.blocks
+            .push(TranscriptBlock::Assistant(crate::app::AssistantBlock {
+                key: "stream:1".to_owned(),
+                content: (0..40)
+                    .map(|index| format!("STREAMED NEW LINE {index}"))
+                    .collect::<Vec<_>>()
+                    .join("\n\n"),
+                streaming: true,
+                ..crate::app::AssistantBlock::default()
+            }));
+        let output = draw(&mut app, 100, 24);
+        assert_eq!(app.scroll_top, anchor, "viewport top must stay anchored");
+        assert!(!app.follow_bottom);
+        assert!(!output.contains("STREAMED NEW LINE 0"));
+        assert!(!output.contains("STREAMED NEW LINE 39"));
+        assert!(output.contains("Jump to latest"));
+
+        // Clicking the floating button jumps to the live output and resumes following.
+        click(&mut app, button.x + 2, button.y);
+        assert!(app.follow_bottom);
+        let output = draw(&mut app, 100, 24);
+        assert!(output.contains("STREAMED NEW LINE 39"));
+        assert!(!output.contains("Jump to latest"));
+        assert!(app.hit_regions.jump_bottom.is_none());
+
+        // Further streaming keeps the viewport at the bottom while following.
+        if let Some(TranscriptBlock::Assistant(block)) = app.blocks.last_mut() {
+            block.content.push_str("\n\nSTREAMED FINAL TAIL");
+        }
+        let output = draw(&mut app, 100, 24);
+        assert!(output.contains("STREAMED FINAL TAIL"));
+
+        // Scroll up again and stream more: still pinned to the old content until
+        // the user scrolls all the way down.
+        wheel(&mut app, true);
+        let output = draw(&mut app, 100, 24);
+        assert!(output.contains("Jump to latest"));
+        let anchor = app.scroll_top;
+        let button = app.hit_regions.jump_bottom.expect("jump button hitbox");
+        if let Some(TranscriptBlock::Assistant(block)) = app.blocks.last_mut() {
+            block.content.push_str("\n\nSTREAMED AFTER SCROLL UP");
+        }
+        let output = draw(&mut app, 100, 24);
+        assert_eq!(app.scroll_top, anchor);
+        assert!(!output.contains("STREAMED AFTER SCROLL UP"));
+        // Scrolling down part way does not jump to the live tail yet.
+        wheel(&mut app, false);
+        let _ = draw(&mut app, 100, 24);
+        assert!(!app.follow_bottom);
+        // Scrolling down to the bottom resumes follow and shows the latest line.
+        for _ in 0..200 {
+            wheel(&mut app, false);
+        }
+        assert!(app.follow_bottom);
+        let output = draw(&mut app, 100, 24);
+        assert!(output.contains("STREAMED AFTER SCROLL UP"));
+        assert!(app.hit_regions.jump_bottom.is_none());
+        assert!(!output.contains("Jump to latest"));
+        let _ = button;
     }
 }

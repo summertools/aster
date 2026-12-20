@@ -274,8 +274,8 @@ while dragging in macOS Terminal to select text.
 Release archives and checksums are included in [`dist/`](dist):
 
 ```text
-dist/aster-v0.4.1-macos-x86_64.tar.gz     macOS 10.15+ · Intel
-dist/aster-v0.4.1-macos-aarch64.tar.gz    macOS 11+   · Apple Silicon
+dist/aster-v0.4.2-macos-x86_64.tar.gz     macOS 10.15+ · Intel
+dist/aster-v0.4.2-macos-aarch64.tar.gz    macOS 11+   · Apple Silicon
 dist/SHA256SUMS
 ```
 
@@ -307,7 +307,7 @@ Manual installation works too:
 ```sh
 cd dist
 shasum -a 256 -c SHA256SUMS
-tar -xzf aster-v0.4.1-macos-x86_64.tar.gz
+tar -xzf aster-v0.4.2-macos-x86_64.tar.gz
 mkdir -p ~/.local/bin && mv aster ~/.local/bin/aster
 aster --version
 ```
@@ -590,6 +590,13 @@ on screen:
 - **Wheel** scrolls the transcript (three lines per tick), info/help overlays,
   approval preview details, and moves the selection in the slash palette,
   model/session/theme pickers, and theme preview.
+- **Stable history while streaming** — scrolling up during a live agent turn
+  anchors the viewport to the same transcript lines; newly streamed output
+  appends below without pushing the view down. Auto-follow resumes only when
+  you scroll all the way back to the bottom, press `Ctrl+End`, or click the
+  floating **`↓ Jump to latest`** pill in the transcript's bottom-right corner
+  (which jumps to the currently streaming output). Finishing or cancelling a
+  turn also preserves your scroll position; each tab keeps its own.
 - **Click** a tab title to switch, `×` to close it, `+ New` to create a tab, and
   `‹`/`›` to move through hidden tabs. Closing a tab never deletes the saved
   session on disk; closing the last tab starts a fresh empty session.
@@ -824,7 +831,7 @@ aster run --resume latest "now update the README for that change"
 
 ```json
 {
-  "version": "0.4.1",
+  "version": "0.4.2",
   "session_id": "ses_…",
   "provider": "deepseek",
   "opencode_plan": "go",
@@ -1172,7 +1179,7 @@ src/
   sanitize.rs    terminal/bidi sanitisation and truncation
 tests/
   integration.rs mock HTTP server + end-to-end agent/CLI tests
-dist/            prebuilt macOS v0.4.1 archives and SHA256SUMS
+dist/            prebuilt macOS v0.4.2 archives and SHA256SUMS
 scripts/         release build script
 ```
 

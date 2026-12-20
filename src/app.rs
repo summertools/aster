@@ -125,7 +125,8 @@ pub struct OpenTab {
     pub session: Session,
     pub blocks: Vec<Block>,
     pub input: InputEditor,
-    pub scroll_from_bottom: usize,
+    /// Absolute top line of the transcript when not following the bottom.
+    pub scroll_top: usize,
     pub follow_bottom: bool,
 }
 
@@ -134,14 +135,14 @@ impl OpenTab {
         session: Session,
         blocks: Vec<Block>,
         input: InputEditor,
-        scroll_from_bottom: usize,
+        scroll_top: usize,
         follow_bottom: bool,
     ) -> Self {
         Self {
             session,
             blocks,
             input,
-            scroll_from_bottom,
+            scroll_top,
             follow_bottom,
         }
     }
@@ -174,6 +175,9 @@ pub struct HitRegions {
     pub tab_new: Option<Rect>,
     pub tab_nav: Vec<(Rect, i8)>,
     pub transcript_hits: Vec<(Rect, TranscriptHit)>,
+    /// Floating "Jump to latest" button shown while scrolled away from the
+    /// bottom of the transcript.
+    pub jump_bottom: Option<Rect>,
     pub sidebar_hits: Vec<(Rect, SidebarHit)>,
     pub popup_rows: Vec<(Rect, usize)>,
     pub popup_rect: Option<Rect>,
@@ -473,9 +477,14 @@ pub struct App {
     pub input: InputEditor,
     pub theme: Theme,
     pub sidebar_enabled: bool,
-    pub scroll_from_bottom: usize,
+    /// Absolute top line of the transcript when `follow_bottom` is false.
+    /// Unlike a distance-from-bottom counter this stays anchored to the same
+    /// content while the agent appends new output below the viewport.
+    pub scroll_top: usize,
     pub follow_bottom: bool,
     pub chat_view_height: usize,
+    /// Total transcript height measured by the last render.
+    pub chat_total_lines: usize,
     pub overlay: Option<Overlay>,
     pub pending_approval: Option<PendingApproval>,
     pub active: Option<ActiveTurn>,
@@ -540,9 +549,10 @@ impl App {
             input: InputEditor::new(),
             theme,
             sidebar_enabled: true,
-            scroll_from_bottom: 0,
+            scroll_top: 0,
             follow_bottom: true,
             chat_view_height: 20,
+            chat_total_lines: 0,
             overlay: None,
             pending_approval: None,
             active: None,
@@ -744,25 +754,53 @@ impl App {
         }
     }
 
-    fn scroll_up(&mut self, lines: usize) {
-        self.follow_bottom = false;
-        self.scroll_from_bottom = self.scroll_from_bottom.saturating_add(lines);
-        self.clamp_scroll();
+    /// Scroll up into history. The first wheel-up while following the bottom
+    /// anchors the viewport to the currently visible content (not to a fixed
+    /// distance from the bottom), so later agent output does not push it down.
+    pub fn scroll_up(&mut self, lines: usize) {
+        if lines == 0 {
+            return;
+        }
+        let max_top = self
+            .chat_total_lines
+            .saturating_sub(self.chat_view_height.max(1));
+        if self.follow_bottom {
+            self.follow_bottom = false;
+            self.scroll_top = max_top.saturating_sub(lines);
+        } else {
+            self.scroll_top = self.scroll_top.saturating_sub(lines);
+        }
     }
 
-    fn scroll_down(&mut self, lines: usize) {
-        self.scroll_from_bottom = self.scroll_from_bottom.saturating_sub(lines);
-        if self.scroll_from_bottom == 0 {
+    /// Scroll down toward the latest output. Only reaching the bottom resumes
+    /// auto-follow; while scrolling up, new output keeps the viewport pinned
+    /// to the same lines until the user explicitly returns to the bottom.
+    pub fn scroll_down(&mut self, lines: usize) {
+        if self.follow_bottom {
+            return;
+        }
+        let max_top = self
+            .chat_total_lines
+            .saturating_sub(self.chat_view_height.max(1));
+        self.scroll_top = self.scroll_top.saturating_add(lines).min(max_top);
+        if self.scroll_top >= max_top {
             self.follow_bottom = true;
         }
     }
 
-    fn clamp_scroll(&mut self) {
-        let page = self.chat_view_height.max(1);
-        let _ = page;
-        // Precise clamping happens at draw time using the total line count; a
-        // generous upper bound keeps PageUp from growing forever.
-        self.scroll_from_bottom = self.scroll_from_bottom.min(200_000);
+    /// Jump back to the latest output and resume following the live agent
+    /// stream (clickable "Jump to latest" button, `Ctrl+End`, or click).
+    pub fn jump_to_bottom(&mut self) {
+        self.follow_bottom = true;
+        self.scroll_top = self
+            .chat_total_lines
+            .saturating_sub(self.chat_view_height.max(1));
+    }
+
+    /// Jump to the oldest visible content and stop following new output.
+    pub fn jump_to_top(&mut self) {
+        self.follow_bottom = false;
+        self.scroll_top = 0;
     }
 
     // -----------------------------------------------------------------------
@@ -866,7 +904,7 @@ impl App {
     fn launch_chat(&mut self, text: String) {
         self.blocks.push(Block::User { text: text.clone() });
         self.follow_bottom = true;
-        self.scroll_from_bottom = 0;
+        self.scroll_top = 0;
         let backup = text.clone();
         self.spawn_worker(TurnKind::Chat, Some(text), Some(backup));
     }
@@ -913,7 +951,7 @@ impl App {
             tab.session = self.session.clone();
             tab.blocks = self.blocks.clone();
             tab.input = self.input.clone();
-            tab.scroll_from_bottom = self.scroll_from_bottom;
+            tab.scroll_top = self.scroll_top;
             tab.follow_bottom = self.follow_bottom;
         }
     }
@@ -924,8 +962,9 @@ impl App {
             self.session = tab.session.clone();
             self.blocks = tab.blocks.clone();
             self.input = tab.input.clone();
-            self.scroll_from_bottom = tab.scroll_from_bottom;
+            self.scroll_top = tab.scroll_top;
             self.follow_bottom = tab.follow_bottom;
+            self.chat_total_lines = 0;
             self.config.provider = self.session.provider;
             self.config.opencode_plan = self.session.opencode_plan;
             self.config.model = self.session.model.clone();
@@ -997,7 +1036,7 @@ impl App {
         self.session = session;
         self.input = InputEditor::new();
         self.follow_bottom = true;
-        self.scroll_from_bottom = 0;
+        self.scroll_top = 0;
         self.overlay = None;
         self.pending_approval = None;
         self.history_index = None;
@@ -1102,7 +1141,7 @@ impl App {
             self.blocks.clear();
             self.input = InputEditor::new();
             self.follow_bottom = true;
-            self.scroll_from_bottom = 0;
+            self.scroll_top = 0;
             self.overlay = None;
             self.pending_approval = None;
             self.history_index = None;
@@ -1696,8 +1735,9 @@ impl App {
             }
         }
         self.overlay = None;
-        self.follow_bottom = true;
-        self.scroll_from_bottom = 0;
+        // Preserve the user's scroll position: if they scrolled up while the
+        // agent was streaming, finishing the turn must not yank the view to
+        // the bottom. `follow_bottom` stays true only if it already was.
         self.update_context_estimate();
         self.sync_active_to_tabs();
     }
@@ -2055,6 +2095,14 @@ impl App {
             self.switch_relative(dir);
             return;
         }
+        if self
+            .hit_regions
+            .jump_bottom
+            .is_some_and(|rect| rect_contains(rect, column, row))
+        {
+            self.jump_to_bottom();
+            return;
+        }
         let sidebar_hit = self
             .hit_regions
             .sidebar_hits
@@ -2302,14 +2350,11 @@ impl App {
                 return;
             }
             KeyCode::Home if ctrl || alt => {
-                self.scroll_from_bottom = 200_000;
-                self.follow_bottom = false;
-                self.clamp_scroll();
+                self.jump_to_top();
                 return;
             }
             KeyCode::End if ctrl || alt => {
-                self.scroll_from_bottom = 0;
-                self.follow_bottom = true;
+                self.jump_to_bottom();
                 return;
             }
             _ => {}
@@ -3754,11 +3799,12 @@ pub fn help_markdown() -> &'static str {
 - `/` opens slash-command guidance · `↑`/`↓` select · `Enter` run the highlighted command · `Esc` dismiss\n\
 - `Enter` send · `Ctrl+J` or `Alt+Enter` newline · `Ctrl+C` clear input, cancel, or quit\n\
 - `Esc` cancel the running turn · in legacy ASK mode: `y` allow once · `a` allow that tool for this turn · `n`/`Esc` deny\n\
-- `PgUp` / `PgDn` scroll the transcript · `Ctrl+Home` / `Ctrl+End` jump · `Ctrl+B` toggle the sidebar\n\
+- `PgUp` / `PgDn` scroll the transcript · `Ctrl+Home` / `Ctrl+End` jump to top / live tail · `Ctrl+B` toggle the sidebar\n\
+- While the agent streams output, scrolling up pins the viewport to the same lines; new output never pushes it down. Scroll back to the bottom, press `Ctrl+End`, or click the floating `↓ Jump to latest` button to resume following the live output\n\
 - `Ctrl+T` new session tab · `Ctrl+N` / `Ctrl+P` next / previous tab · clicking tabs and `+ New` works too\n\
 - `↑` / `↓` browse input history for single-line input\n\
 - `Ctrl+U` delete to line start · `Ctrl+K` delete to line end · `Ctrl+W` delete previous word\n\
-- **Mouse** — wheel scrolls history or overlays; click thinking labels, tool rows, the mode badge, sidebar section headers, tabs, and overlay rows; in macOS Terminal hold Option while dragging to select text\n\n\
+- **Mouse** — wheel scrolls history or overlays (scrolling up during a live stream anchors the view; click `↓ Jump to latest` in the transcript to jump to the current output and resume auto-follow); click thinking labels, tool rows, the mode badge, sidebar section headers, tabs, and overlay rows; in macOS Terminal hold Option while dragging to select text\n\n\
 ## Commands\n\
 - `/model [id]` pick a model (DeepSeek, OpenCode Go, OpenCode pay-as-you-go, OpenCode Free) or set an id\n\
 - `/provider <deepseek|opencode> [go|payg]` switch provider or OpenCode plan\n\
@@ -4708,5 +4754,53 @@ mod tests {
         app.set_model_direct("hy4-flash-free");
         assert_eq!(app.config.opencode_plan, OpenCodePlan::Payg);
         assert!(app.toast.as_ref().unwrap().text.contains("pay-as-you-go"));
+    }
+
+    #[test]
+    fn scroll_anchor_stays_put_while_streaming_and_finish_preserves_position() {
+        let (_dir, mut app) = new_test_app();
+        app.chat_view_height = 20;
+        app.chat_total_lines = 100;
+        app.follow_bottom = true;
+        app.scroll_up(5);
+        assert!(!app.follow_bottom);
+        assert_eq!(app.scroll_top, 75);
+
+        // New output below grows total lines but leaves the anchored top fixed.
+        app.chat_total_lines = 140;
+        app.scroll_down(5);
+        assert_eq!(app.scroll_top, 80);
+        assert!(!app.follow_bottom, "still above the new bottom");
+
+        // Reaching the bottom resumes follow; jump_to_bottom does it directly.
+        app.scroll_down(40);
+        assert!(app.follow_bottom);
+        assert_eq!(app.scroll_top, 120);
+        app.jump_to_top();
+        assert!(!app.follow_bottom);
+        assert_eq!(app.scroll_top, 0);
+        app.jump_to_bottom();
+        assert!(app.follow_bottom);
+
+        // Finishing an active turn must not yank a scrolled-up viewport to the
+        // bottom.
+        app.follow_bottom = false;
+        app.scroll_top = 12;
+        let (_tx, rx) = mpsc::channel();
+        app.active = Some(ActiveTurn {
+            rx,
+            cancel: Arc::new(AtomicBool::new(false)),
+            started: Instant::now(),
+            last_activity: Instant::now(),
+            step: 1,
+            kind: TurnKind::Chat,
+            cancelling: false,
+            worker: None,
+            notices: Vec::new(),
+            input_backup: None,
+        });
+        app.handle_finished(None, TurnOutcome::Completed, None);
+        assert!(!app.follow_bottom);
+        assert_eq!(app.scroll_top, 12);
     }
 }

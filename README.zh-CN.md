@@ -206,8 +206,8 @@ Terminal 中按住 **Option** 拖动可选择文本。
 仓库的 [`dist/`](dist) 目录已包含可直接使用的归档与校验文件：
 
 ```text
-dist/aster-v0.4.1-macos-x86_64.tar.gz     macOS 10.15+ · Intel
-dist/aster-v0.4.1-macos-aarch64.tar.gz    macOS 11+   · Apple Silicon
+dist/aster-v0.4.2-macos-x86_64.tar.gz     macOS 10.15+ · Intel
+dist/aster-v0.4.2-macos-aarch64.tar.gz    macOS 11+   · Apple Silicon
 dist/SHA256SUMS
 ```
 
@@ -238,7 +238,7 @@ export PATH="$HOME/.local/bin:$PATH"
 ```sh
 cd dist
 shasum -a 256 -c SHA256SUMS
-tar -xzf aster-v0.4.1-macos-x86_64.tar.gz
+tar -xzf aster-v0.4.2-macos-x86_64.tar.gz
 mkdir -p ~/.local/bin && mv aster ~/.local/bin/aster
 aster --version
 ```
@@ -482,6 +482,11 @@ SGR 坐标（`?1000h` + `?1006h`），不启用悬停/拖动移动追踪，避�
 
 - **滚轮**：滚动对话记录（每格 3 行）、信息/帮助浮层与审批详情，在选择器、命令面板
   与主题选择器中移动选项并触发主题实时预览。
+- **输出期间稳定历史视图**：Agent 正在流式输出时向上滚动，视图会锚定在原来的对话
+  行，新输出只会在下方追加，不会把视图往下推。只有滚轮滚回最底部、按 `Ctrl+End`，
+  或点击对话区右下角浮动的 **`↓ Jump to latest`** 按钮，才会跳到当前正在输出的最新
+  位置并恢复自动跟随。回合结束、取消或出错也不会强制滚到底部；每个标签页独立保存
+  滚动位置。
 - **点击**：点击标签标题切换会话、`×` 关闭标签、`+ New` 新建标签、`‹`/`›` 滚动
   标签栏。关闭标签不会删除磁盘上的会话；关闭最后一个标签会新建空会话。
 - **点击**：思考标题或工具行折叠/展开详情；顶栏模式徽标或输入框标题切换 BUILD/PLAN；
@@ -676,7 +681,7 @@ aster run --resume latest "现在更新 README"
 
 ```json
 {
-  "version": "0.4.1",
+  "version": "0.4.2",
   "session_id": "ses_…",
   "provider": "deepseek",
   "opencode_plan": "go",
@@ -982,7 +987,7 @@ src/
   sanitize.rs    终端/双向字符清理与截断
 tests/
   integration.rs 模拟 HTTP 服务端 + Agent/CLI 端到端测试
-dist/            预编译 macOS v0.4.1 归档与 SHA256SUMS
+dist/            预编译 macOS v0.4.2 归档与 SHA256SUMS
 scripts/         发布构建脚本
 ```
 
